@@ -128,7 +128,8 @@ data-binary = \"$esc\""
 
 # Flat fields of a JSON answer in $TMP/body as key=value lines (strings without quotes or backslashes, integers).
 answer_fields() {
-  tr -d '\r\n' < "$TMP/body" | sed -n -E \
+  # end the one line with a newline: BSD sed (macOS) prints every p of a last line without one with no newline
+  { tr -d '\r\n' < "$TMP/body"; printf '\n'; } | sed -n -E \
     -e "h;s/.*[{,]$WS\"access_token\"$WS:$WS\"([0-9A-Za-z._~-]+)\".*/access_token=\\1/p;g" \
     -e "h;s/.*[{,]$WS\"refresh_token\"$WS:$WS\"([0-9A-Za-z._~-]+)\".*/refresh_token=\\1/p;g" \
     -e "h;s/.*[{,]$WS\"device_code\"$WS:$WS\"([0-9A-Za-z._~-]+)\".*/device_code=\\1/p;g" \
