@@ -38,6 +38,11 @@ The refusal is only advice; it never changes a model by itself.
 The tools come from the plugin's MCP server `agent-services`. They work only while this computer is signed in;
 signed out, the server shows as failed and Cursor works as usual.
 
+On macOS and Linux the plugin's own `agent-services` server always fails with `spawn powershell ENOENT`: that is
+expected. The session-start hook adds a second server, `agent-services-sh`, to `~/.cursor/mcp.json`, and it provides
+the same tools; the user may switch the plugin's `agent-services` server off. Use the `agent-services-sh` tools there
+and do not report the PowerShell error as a fault.
+
 - `status`: whether the sign-in, the license and the company setting allow the service, and the methods choice.
 - `lesson_lookup`: the methods for one work phase (plan, implement, test, review, deliver, checkpoint).
 - `router_advice`: the advised model and effort for a task name that starts with a task word.

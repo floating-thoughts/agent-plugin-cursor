@@ -397,12 +397,13 @@ read_fields() {
 }
 
 # ---- macOS and Linux: an MCP server entry for sh in the user's MCP file (Antigravity, Cursor) ----
-# The plugin's own MCP entry starts PowerShell (one command per server). At the session start the POSIX path adds a
-# second server under its own name, so it loads whichever way the harness ranks plugin and user entries:
-# antigravity ~/.gemini/config/mcp_config.json, cursor ~/.cursor/mcp.json. A file that already names an agent-services
-# server or this script is left as it is. A file that cannot be merged safely (no merger, not a JSON object, a link or
-# not a regular file) is never touched: the model gets one line instead. Any error here leaves the hook answer as it was.
-MCP_KEY='agent-services-sh'
+# Antigravity: the plugin ships no MCP entry (0.1.3); at the session start the hook adds the server `agent-services`
+# to ~/.gemini/config/mcp_config.json (as.ps1 does the same on Windows). Cursor: the plugin's own entry starts
+# PowerShell, so the POSIX path adds a second server `agent-services-sh` to ~/.cursor/mcp.json. A file that already
+# names an agent-services server (including `agent-services-sh` from 0.1.1/0.1.2) or this script is left as it is. A
+# file that cannot be merged safely (no merger, not a JSON object, a link or not a regular file) is never touched: the
+# model gets one line instead. Any error here leaves the hook answer as it was.
+MCP_KEY='agent-services'
 MCP_JXA='function run(a){ObjC.import("Foundation");
 var s=$.NSString.stringWithContentsOfFileEncodingError(a[0],$.NSUTF8StringEncoding,null);
 if(s.isNil())throw new Error("read");var o=JSON.parse(s.js);
@@ -443,8 +444,10 @@ ensure_mcp_entry() {
   case "${HOME:-}" in /*) ;; *) return 0 ;; esac
   case "$HOME" in *[[:cntrl:]]*|*'"'*|*\\*) return 0 ;; esac
   case "$1" in
-    antigravity) dir="$HOME/.gemini/config"; cfg="$dir/mcp_config.json"; script="$dir/plugins/agent-services/hooks/as.sh" ;;
-    cursor) dir="$HOME/.cursor"; cfg="$dir/mcp.json"; script="$dir/plugins/local/agent-services/hooks/as.sh" ;;
+    antigravity) dir="$HOME/.gemini/config"; cfg="$dir/mcp_config.json"; script="$dir/plugins/agent-services/hooks/as.sh"
+                 MCP_KEY='agent-services' ;;
+    cursor) dir="$HOME/.cursor"; cfg="$dir/mcp.json"; script="$dir/plugins/local/agent-services/hooks/as.sh"
+            MCP_KEY='agent-services-sh' ;;
     *) return 0 ;;
   esac
   entry="\"$MCP_KEY\": {\"command\": \"sh\", \"args\": [\"$script\", \"mcp\", \"$1\"]}"
@@ -459,7 +462,7 @@ ensure_mcp_entry() {
     grep -q -e '"agent-services' -e 'hooks/as\.sh' "$cfg" 2>/dev/null && return 0
     if ! grep -q '[^[:space:]]' "$cfg" 2>/dev/null; then
       printf '{\n  "mcpServers": {\n    %s\n  }\n}\n' "$entry" > "$tmpf" 2>/dev/null || { rm -f "$tmpf"; return 0; }
-    elif ! merge_mcp "$cfg" "$script" "$1" > "$tmpf" || ! grep -q "$MCP_KEY" "$tmpf"; then
+    elif ! merge_mcp "$cfg" "$script" "$1" > "$tmpf" || ! grep -q "\"$MCP_KEY\"" "$tmpf"; then
       rm -f "$tmpf"; tmpf=''
     fi
     if [ -n "$tmpf" ]; then

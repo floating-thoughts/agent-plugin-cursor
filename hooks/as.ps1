@@ -344,6 +344,105 @@ function Get-Fields([string]$h, $text) {
     return $f
 }
 
+# ---- Antigravity: the MCP server entry in the user's MCP file ----
+# The plugin ships no MCP entry (0.1.3): at SessionStart the hook adds the server `agent-services` (PowerShell with
+# the absolute script path) to %USERPROFILE%\.gemini\config\mcp_config.json, as as.sh does on macOS and Linux.
+# Antigravity reloads that file while it runs. Absent: written. A file that already names an agent-services server
+# (including `agent-services-sh` from as.sh) or a hooks\as.ps1 / hooks/as.sh script: untouched. Otherwise merged with
+# ConvertFrom-Json after a round-trip check, the first original kept as <file>.bak-agent-services, the result written
+# to a temp file beside it and moved over the original. A link, a file that does not parse, is not an object or does
+# not round-trip: unchanged, and Set-McpEntry returns one line for the model. Any error leaves everything as it was.
+$MCP_KEY = 'agent-services'
+
+function ConvertTo-JsonText([string]$s) { return '"' + $s.Replace('\', '\\').Replace('"', '\"') + '"' }
+
+function Get-McpServer([string]$script) {
+    return [ordered]@{ command = 'powershell'; args = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script, 'mcp', 'antigravity') }
+}
+
+function Test-Reparse([string]$p) {
+    return ([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint) -ne 0
+}
+
+# Returns '' or one line (not JSON-escaped) for the model.
+function Set-McpEntry {
+    $home_ = $env:USERPROFILE
+    if (-not $home_ -or -not [IO.Path]::IsPathRooted($home_) -or $home_ -match '["\x00-\x1f]') { return '' }
+    $dir = [IO.Path]::Combine($home_, '.gemini', 'config')
+    $cfg = Join-Path $dir 'mcp_config.json'
+    $script = [IO.Path]::Combine($dir, 'plugins', 'agent-services', 'hooks', 'as.ps1')
+    $argsJson = (@('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script, 'mcp', 'antigravity') |
+        ForEach-Object { ConvertTo-JsonText $_ }) -join ', '
+    $entry = (ConvertTo-JsonText $MCP_KEY) + ': {"command": "powershell", "args": [' + $argsJson + ']}'
+    $fresh = "{`n  `"mcpServers`": {`n    " + $entry + "`n  }`n}`n"
+    $hint = 'agent-services: for its tools on Windows, add this server under "mcpServers" in ' + $cfg + ', then start a new session: {' + $entry + '}'
+    $tmp = "$cfg.agent-services.$PID.tmp"
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    try {
+        if (-not [IO.File]::Exists($cfg) -and -not [IO.Directory]::Exists($cfg)) {
+            [void][IO.Directory]::CreateDirectory($dir)
+            [IO.File]::WriteAllText($tmp, $fresh, $utf8)
+            [IO.File]::Move($tmp, $cfg)
+            return ''
+        }
+        if (-not [IO.File]::Exists($cfg) -or (Test-Reparse $cfg) -or (Test-Reparse $dir)) { return $hint }
+        $text = [IO.File]::ReadAllText($cfg, $utf8)
+        if ($text.Contains('"agent-services') -or $text -match 'hooks[\\/]+as\.(ps1|sh)') { return '' }
+        if ($text.Trim().Length -eq 0) {
+            $out = $fresh
+        } else {
+            try { $o = $text | ConvertFrom-Json } catch { return $hint }
+            if (-not ($o -is [Management.Automation.PSCustomObject])) { return $hint }
+            # read the value directly: a function return would unroll an empty array to $null
+            $mp = $o.PSObject.Properties | Where-Object { $_.Name -ceq 'mcpServers' } | Select-Object -First 1
+            $m = $null; if ($mp) { $m = $mp.Value }
+            $had = -not ($null -eq $m)
+            if (-not $had -and $mp) { $o.PSObject.Properties.Remove('mcpServers') }
+            # what must survive unchanged: the whole file, or the file without a missing or null mcpServers
+            $before = ConvertTo-Json -InputObject $o -Depth 100 -Compress
+            if (-not $had) { $m = New-Object PSObject; $o | Add-Member -NotePropertyName 'mcpServers' -NotePropertyValue $m }
+            if (-not ($m -is [Management.Automation.PSCustomObject])) { return $hint }
+            if ($m.PSObject.Properties | Where-Object { $_.Name -eq $MCP_KEY }) { return $hint }
+            $mine = New-Object PSObject -Property (Get-McpServer $script)
+            $m | Add-Member -NotePropertyName $MCP_KEY -NotePropertyValue $mine
+            $out = (ConvertTo-Json -InputObject $o -Depth 100) + "`n"
+            # round trip: the text written must parse back to the original plus exactly this entry
+            $back = $out | ConvertFrom-Json
+            $bm = Get-Prop $back 'mcpServers'
+            $got = Get-Prop $bm $MCP_KEY
+            if ($null -eq $got -or (ConvertTo-Json -InputObject $got -Compress) -cne (ConvertTo-Json -InputObject $mine -Compress)) { return $hint }
+            $bm.PSObject.Properties.Remove($MCP_KEY)
+            if (-not $had) { $back.PSObject.Properties.Remove('mcpServers') }
+            if ((ConvertTo-Json -InputObject $back -Depth 100 -Compress) -cne $before) { return $hint }
+        }
+        [IO.File]::WriteAllText($tmp, $out, $utf8)
+        $bak = "$cfg.bak-agent-services"
+        if (-not [IO.File]::Exists($bak)) { [IO.File]::Copy($cfg, $bak) }
+        [IO.File]::Replace($tmp, $cfg, [NullString]::Value)
+        return ''
+    } catch {
+        return ''
+    } finally {
+        try { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } } catch { }
+    }
+}
+
+# Puts the hint line in front of the hook answer (a fresh context answer when there is none or it is {}).
+function Add-McpHint([string]$h, [string]$line) {
+    $esc = (ConvertTo-JsonText $line).Trim('"')
+    $text = $null
+    if ($null -ne $script:Answer) { $text = [Text.Encoding]::UTF8.GetString($script:Answer) }
+    if ($null -eq $text -or $text.Trim() -ceq '{}' -or $text.Trim().Length -eq 0) {
+        $script:Answer = [Text.Encoding]::UTF8.GetBytes((Get-ContextAnswer $h $esc))
+        return
+    }
+    $pre = '{"injectSteps":['
+    if (-not $text.StartsWith($pre, [StringComparison]::Ordinal)) { return }
+    $rest = $text.Substring($pre.Length)
+    $sep = ','; if ($rest.StartsWith(']')) { $sep = '' }
+    $script:Answer = [Text.Encoding]::UTF8.GetBytes($pre + '{"systemMessage":{"systemMessage":"' + $esc + '"}}' + $sep + $rest)
+}
+
 # ---- modes ----
 
 # Sets $script:Answer (byte[]) when there is something other than the neutral answer to print.
@@ -461,7 +560,10 @@ if ($mode -ceq 'mcp' -or $mode -ceq 'login' -or $mode -ceq 'logout' -or $mode -c
     exit 1
 }
 
+$mcpHint = ''
+if ($mode -ceq 'antigravity' -and $arg1 -ceq 'SessionStart') { try { $mcpHint = Set-McpEntry } catch { $mcpHint = '' } }
 Invoke-Hook $mode $arg1
+if ($mcpHint) { try { Add-McpHint $mode $mcpHint } catch { } }
 $answer = $script:Answer
 if ($null -eq $answer) { $answer = [Text.Encoding]::UTF8.GetBytes((Get-Neutral $mode $arg1)) }
 if ($answer.Length -gt 0) {

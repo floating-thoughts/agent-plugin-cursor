@@ -1,7 +1,7 @@
 {
   "name": "agent-services",
   "displayName": "agent-services",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "agent-services for Cursor: working methods once per conversation, a model suggestion before subagents and the agent-services tools, from the agent-services server; needs a signed-in account",
   "author": { "name": "Yi Zhang" },
   "homepage": "https://github.com/floating-thoughts/agent-plugin-cursor",

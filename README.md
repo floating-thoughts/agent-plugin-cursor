@@ -51,6 +51,10 @@ runs PowerShell; the session-start hook adds a second server, `agent-services-sh
 - when it cannot merge safely (no `python3` on Linux, a file that is not a JSON object, a link), it changes nothing
   and the session start tells the model the exact entry to add.
 
+On macOS and Linux the plugin's own `agent-services` server shows as failed (`spawn powershell ENOENT`). That is
+expected: `agent-services-sh` provides the same tools. You may switch the plugin's `agent-services` server off in
+Cursor's MCP settings.
+
 To add it by hand instead, put this server under `mcpServers` in `~/.cursor/mcp.json`, with `~` written out as your
 home folder:
 
