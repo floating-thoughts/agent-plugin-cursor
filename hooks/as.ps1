@@ -18,6 +18,8 @@ $STDIN_CAP = 1048576
 $BODY_CAP = 65536
 $MCP_CAP = 4194304
 $HOOK_MS = 3000
+$HOOK_BUDGET_MS = 4000   # hook mode: every request starts and ends within this time from process start (hooks.json: 5 s)
+$script:Deadline = $null  # hook mode: the UTC time after which nothing more is sent
 $MCP_MS = 30000
 $LOCK_STALE = 10
 $AUTO_START_EVERY = 43200
@@ -114,6 +116,11 @@ function Save-Grant($g) {
 # POST; $content is @{ type; data }. Returns @{ status; body (byte[]) } or $null on any error (connect, timeout over
 # the whole exchange, cut body, body over the cap). Redirects are not followed.
 function Invoke-Svc([string]$path, $content, [string]$token, [int]$ms, [int]$cap) {
+    if ($null -ne $script:Deadline) {
+        $left = ($script:Deadline - [DateTime]::UtcNow).TotalMilliseconds
+        if ($left -lt 100) { return $null }
+        if ($left -lt $ms) { $ms = [int]$left }
+    }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $resp = $null
     try {
@@ -172,6 +179,7 @@ function ConvertFrom-Body($r) {
 function Invoke-Refresh([string]$h, $g) {
     $lock = Join-Path $script:Dir 'grant.lock'
     $deadline = [DateTime]::UtcNow.AddMilliseconds($HOOK_MS)
+    if ($null -ne $script:Deadline -and $script:Deadline -lt $deadline) { $deadline = $script:Deadline }
     $held = $false
     while (-not $held) {
         try { ([IO.File]::Open($lock, 'CreateNew', 'Write', 'None')).Dispose(); $held = $true } catch {
@@ -341,6 +349,12 @@ function Get-Fields([string]$h, $text) {
 # Sets $script:Answer (byte[]) when there is something other than the neutral answer to print.
 $script:Answer = $null
 function Invoke-Hook([string]$h, [string]$e) {
+    $now = [DateTime]::UtcNow
+    $script:Deadline = $now.AddMilliseconds($HOOK_BUDGET_MS)
+    try {
+        $t = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().AddMilliseconds($HOOK_BUDGET_MS)
+        if ($t -lt $script:Deadline) { $script:Deadline = $t }
+    } catch { }
     try {
         $text = Read-Payload
         if (-not $CLIENTS.ContainsKey($h) -or -not ($e -cmatch $VALUE_RX)) { return }
@@ -364,10 +378,13 @@ function Invoke-Hook([string]$h, [string]$e) {
 
 function Get-RpcError([string]$line) {
     try { $o = $line | ConvertFrom-Json } catch { return $null }
+    # a notification (no top-level id) gets nothing; an id outside the value set is answered with id null
+    if (-not ($o -is [Management.Automation.PSCustomObject])) { return $null }
+    if (-not ($o.PSObject.Properties | Where-Object { $_.Name -ceq 'id' })) { return $null }
     $id = Get-Prop $o 'id'
     if (($id -is [int] -or $id -is [long]) -and $id -ge 0) { $idj = [string]$id }
     elseif ($id -is [string] -and $id -cmatch $VALUE_RX) { $idj = '"' + $id + '"' }
-    else { return $null }
+    else { $idj = 'null' }
     return '{"jsonrpc":"2.0","id":' + $idj + ',"error":{"code":-32000,"message":"agent-services is not reachable"}}'
 }
 

@@ -15,11 +15,12 @@ STDIN_CAP=1048576
 BODY_CAP=65536
 MCP_CAP=4194304
 HOOK_S=3
+HOOK_BUDGET_MS=4000   # hook mode: every request starts and ends within this time from the start (hooks.json: 5 s)
+HOOK_END=0            # hook mode: the millisecond clock value after which nothing more is sent (0: no deadline)
 MCP_S=30
 LOCK_STALE=10
 AUTO_START_EVERY=43200
 WS='[[:space:]]*'
-VAL='("[0-9A-Za-z._:-]{1,128}"|[0-9]{1,20})'
 
 open_browser() { case "$(uname -s 2>/dev/null)" in Darwin) open "$1" ;; *) xdg-open "$1" ;; esac >/dev/null 2>&1 & }
 
@@ -105,8 +106,9 @@ STATUS=000
 request_() {
   STATUS=000
   mk_tmp || return 1
+  secs=$(budget_s "$2") || return 1
   rm -f "$TMP/body"
-  STATUS=$(printf '%s\n' "$5" | curl -q -sS -X POST --max-time "$2" --max-filesize "$3" -H "Content-Type: $4" \
+  STATUS=$(printf '%s\n' "$5" | curl -q -sS -X POST --max-time "$secs" --max-filesize "$3" -H "Content-Type: $4" \
     -o "$TMP/body" -w '%{http_code}' -K - "$BASE$1" 2>/dev/null) || STATUS=000
   [ -f "$TMP/body" ] || : > "$TMP/body"
   size=$(wc -c < "$TMP/body" | tr -d ' ')
@@ -161,12 +163,43 @@ read_answer() {
 
 now_s() { date +%s; }
 
+# Millisecond clock: GNU date, else perl (macOS), else whole seconds. pick_clock sets MS_CMD once.
+MS_CMD=s
+pick_clock() {
+  case "$(date +%s%N 2>/dev/null)" in ''|*[!0-9]*) ;; *) MS_CMD=date; return ;; esac
+  case "$(perl -MTime::HiRes=time -e 'printf("%d", time()*1000)' 2>/dev/null)" in ''|*[!0-9]*) MS_CMD=s ;; *) MS_CMD=perl ;; esac
+}
+now_ms() {
+  case "$MS_CMD" in
+    date) t=$(date +%s%N); printf '%s' "${t%??????}" ;;
+    perl) perl -MTime::HiRes=time -e 'printf("%d", time()*1000)' ;;
+    *) printf '%s000' "$(now_s)" ;;
+  esac
+}
+
+# budget_s <seconds>: the request timeout to use; in hook mode capped by the time left before HOOK_END, and a
+# failure (send nothing) when less than 100 ms is left. Prints seconds with milliseconds for curl --max-time.
+budget_s() {
+  [ "$HOOK_END" -gt 0 ] || { printf '%s' "$1"; return 0; }
+  left=$((HOOK_END - $(now_ms)))
+  [ "$left" -ge 100 ] || return 1
+  [ "$left" -lt $(($1 * 1000)) ] || { printf '%s' "$1"; return 0; }
+  printf '%d.%03d' $((left / 1000)) $((left % 1000))
+}
+
 # ---- refresh under a lock directory (mkdir is atomic; stale after LOCK_STALE seconds) ----
 
+# mtime_s <path>: modification time in epoch seconds (GNU/busybox stat -c, else BSD/macOS stat -f)
+mtime_s() {
+  m=$(stat -c %Y "$1" 2>/dev/null) || m=$(stat -f %m "$1" 2>/dev/null) || m=''
+  is_int "$m" && printf '%s' "$m"
+}
+
 lock_age() {
-  # seconds since the lock directory was made (from the stamp file written inside it)
+  # seconds since the lock directory was made: from the stamp file written inside it, else (a holder killed
+  # between mkdir and the stamp) from the directory's own modification time
   t=$(cat "$DIR/grant.lock/t" 2>/dev/null) || t=''
-  is_int "$t" || { printf '0'; return; }
+  is_int "$t" || t=$(mtime_s "$DIR/grant.lock") || { printf '0'; return; }
   printf '%s' $(( $(now_s) - t ))
 }
 
@@ -178,6 +211,7 @@ refresh_grant() {
     if load_grant && [ "$G_ACCESS" != "$old" ] && [ "$G_EXPIRES" -gt "$(now_s)" ]; then return 0; fi
     tries=$((tries + 1))
     [ "$tries" -lt 30 ] || return 1
+    budget_s 1 > /dev/null || return 1
     sleep 0.1 2>/dev/null || sleep 1
   done
   now_s > "$DIR/grant.lock/t"
@@ -296,34 +330,68 @@ context_answer() {
 }
 
 # ---- fields: only named keys; the raw text is never searched (lastUserInput is in every agy payload) ----
-# A key counts only right after "{" or "," (a quote inside a JSON string is always escaped, so prompt text cannot
-# fake one); a value counts only as a whole string of the value set or a bare integer.
 
-field_script() {
+# top_fields "<paths>": reads one JSON text on standard input and prints path=value for each wanted path that is a
+# key of the top-level object ("key") or of an object directly under it ("parent.key"); deeper keys and keys inside
+# arrays never count. The first occurrence wins. Strings print with their quotes, other scalars raw, an object or
+# array value as "{" or "[". The text is split on quotes first (an escaped quote stays inside its string), so text
+# inside a string can never look like a key.
+top_fields() {
+  tr -d '\r\n' | awk -v want=" $1 " '
+function emit(v,  p) {
+  if (stk == "{") p = key[1]; else if (stk == "{{") p = key[1] "." key[2]; else return
+  if (index(want, " " p " ") && !(p in seen)) { seen[p] = 1; print p "=" v }
+}
+function flush() { if (lit != "") { if (ex == "v") emit(lit); ex = ""; lit = "" } }
+function structural(t,  i, c, n) {
+  n = length(t)
+  for (i = 1; i <= n; i++) {
+    c = substr(t, i, 1)
+    if (c == "{" || c == "[") { flush(); if (ex == "v") emit(c); stk = stk c; ex = (c == "{") ? "k" : "v" }
+    else if (c == "}" || c == "]") { flush(); stk = substr(stk, 1, length(stk) - 1); ex = "" }
+    else if (c == ",") { flush(); ex = (substr(stk, length(stk)) == "{") ? "k" : "v" }
+    else if (c == ":") { flush(); ex = "v" }
+    else if (c == " " || c == "\t") flush()
+    else if (ex == "v") lit = lit c
+  }
+}
+{ s = s $0 }
+END {
+  n = split(s, P, "\"")
+  ins = 0
+  for (k = 1; k <= n; k++) {
+    if (!ins) { structural(P[k]); if (k < n) { ins = 1; cur = "" }; continue }
+    if (k == n) break
+    cur = cur P[k]
+    if (match(P[k], /\\+$/) && RLENGTH % 2 == 1) { cur = cur "\""; continue }
+    ins = 0
+    if (ex == "k" && substr(stk, length(stk)) == "{") { key[length(stk)] = cur; ex = "c" }
+    else if (ex == "v") { emit("\"" cur "\""); ex = "" }
+  }
+}'
+}
+
+# ok_value <raw value from top_fields>: prints it without quotes when it is a string of the value set or a bare
+# integer of at most 20 digits; fails otherwise
+ok_value() {
   case "$1" in
-    antigravity) t=conversationId; u=invocationNum; o=toolCall; n=name; m=modelName ;;
-    *) t=conversation_id; u=generation_id; o=tool_name; n=''; m='' ;;
+    \"*\") v=${1#\"}; v=${v%\"}; is_value "$v" || return 1 ;;
+    *) v=$1; case "$v" in ''|*[!0-9]*) return 1 ;; esac; [ "${#v}" -le 20 ] || return 1 ;;
   esac
-  printf '%s\n' "h;s/.*[{,]$WS\"$t\"$WS:$WS$VAL$WS[,}].*/thread=\\1/p;g"
-  printf '%s\n' "h;s/.*[{,]$WS\"$u\"$WS:$WS$VAL$WS[,}].*/turn=\\1/p;g"
-  if [ "$1" = antigravity ]; then
-    printf '%s\n' "h;s/.*[{,]$WS\"$o\"$WS:$WS\\{(([^{}]|\\{[^{}]*\\})*,)?$WS\"$n\"$WS:$WS$VAL$WS[,}].*/tool=\\3/p;g"
-    printf '%s\n' "h;s/.*[{,]$WS\"$m\"$WS:$WS$VAL$WS[,}].*/model=\\1/p;g"
-  else
-    printf '%s\n' "h;s/.*[{,]$WS\"$o\"$WS:$WS$VAL$WS[,}].*/tool=\\1/p;g"
-    printf '%s\n' "h;s/.*[{,]$WS\"tool_input\"$WS:$WS\\{(([^{}]|\\{[^{}]*\\})*,)?$WS\"model\"$WS:$WS$VAL$WS[,}].*/model=\\3/p;g"
-  fi
+  printf '%s' "$v"
 }
 
 F_thread=''; F_turn=''; F_tool=''; F_model=''
 read_fields() {
   [ -s "$TMP/in" ] || return 0
-  field_script "$1" > "$TMP/script"
-  tr -d '\r\n' < "$TMP/in" | sed -n -E -f "$TMP/script" > "$TMP/fields" 2>/dev/null || return 0
+  case "$1" in
+    antigravity) t=conversationId; u=invocationNum; o=toolCall.name; m=modelName ;;
+    *) t=conversation_id; u=generation_id; o=tool_name; m=tool_input.model ;;
+  esac
+  top_fields "$t $u $o $m" < "$TMP/in" > "$TMP/fields" 2>/dev/null || return 0
   while IFS='=' read -r k v || [ -n "$k" ]; do
-    v=${v#\"}; v=${v%\"}
-    is_value "$v" || continue
-    case "$k" in thread) F_thread=$v ;; turn) F_turn=$v ;; tool) F_tool=$v ;; model) F_model=$v ;; esac
+    v=$(ok_value "$v") || continue
+    case "$k" in "$t") F_thread=$v ;; "$u") F_turn=$v ;; "$o") F_tool=$v ;; "$m") F_model=$v ;; esac
   done < "$TMP/fields"
 }
 
@@ -367,11 +435,13 @@ hook_main() {
 }
 
 rpc_error() {
-  # one JSON-RPC error for a request whose id is found exactly once (a notification gets nothing)
-  ids=$(printf '%s' "$1" | tr -d '\r\n' | grep -o -E "[{,]$WS\"id\"$WS:$WS$VAL$WS[,}]" | sed -E "s/^[{,]$WS\"id\"$WS:$WS//; s/$WS[,}]\$//")
-  [ -n "$ids" ] || return 1
-  [ "$(printf '%s\n' "$ids" | wc -l | tr -d ' ')" = 1 ] || return 1
-  printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"agent-services is not reachable"}}\n' "$ids"
+  # one JSON-RPC error for a request with a top-level id (a notification, without one, gets nothing); an id outside
+  # the value set is answered with id null, as JSON-RPC does when the id cannot be determined
+  raw=$(printf '%s' "$1" | top_fields id | sed -n 's/^id=//p')
+  [ -n "$raw" ] || return 1
+  id=$(ok_value "$raw") || id=null
+  case "$raw" in \"*) [ "$id" = null ] || id="\"$id\"" ;; esac
+  printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"agent-services is not reachable"}}\n' "$id"
 }
 
 bridge_main() {
@@ -437,5 +507,8 @@ esac
 
 HARNESS=${1:-}; EVENT=${2:-}
 trap finish_hook INT TERM HUP
+pick_clock
+[ "$MS_CMD" = s ] && HOOK_BUDGET_MS=3000   # whole seconds: the start is rounded down, so leave out the lost second
+HOOK_END=$(($(now_ms) + HOOK_BUDGET_MS))
 hook_main
 finish_hook
