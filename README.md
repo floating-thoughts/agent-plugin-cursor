@@ -18,8 +18,10 @@ Then restart Cursor or run **Developer: Reload Window**, and check that agent-se
 **Customize**. Local plugins load in the Cursor editor and the Cursor CLI. In a company where the admin turned
 **Allow Local Plugin Imports** off, ask the admin.
 
-Requirements: Windows with Windows PowerShell 5.1 (built in), or macOS or Linux with `sh` and `curl`. Copying the
-folder and reloading Cursor is all on every system: each hook runs the Windows script, or the `sh` script where
+Requirements: Windows with Windows PowerShell 5.1 (built in), or macOS or Linux with `sh` and `curl`. To merge
+entries into an existing `~/.cursor/mcp.json` or `~/.cursor/hooks.json`, macOS uses `osascript` (built in) and Linux
+uses `python3`; without `python3` the file is left as it is. Copying the folder and reloading Cursor is all on every
+system: each hook runs the Windows script, or the `sh` script where
 PowerShell is missing. On macOS and Linux the first session start also adds the tools' server entry for `sh` to
 your `~/.cursor/mcp.json`, and that server adds the hooks to your `~/.cursor/hooks.json` (see "macOS and Linux"
 below); Cursor may read `mcp.json` before the hook runs, so the agent-services tools can appear only from the next

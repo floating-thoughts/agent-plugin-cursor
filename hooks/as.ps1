@@ -23,6 +23,8 @@ $script:Deadline = $null  # hook mode: the UTC time after which nothing more is 
 $MCP_MS = 30000
 $LOCK_STALE = 10
 $AUTO_START_EVERY = 43200
+$script:LastStart = $null       # the last answer of /oauth/device_authorization (login says why it failed)
+$script:LastPollError = $null   # the error code of the last device poll
 
 function Open-Browser([string]$u) { Start-Process -FilePath $u }
 
@@ -231,8 +233,10 @@ function Invoke-Authed([string]$h, $g, [string]$path, [byte[]]$body, [int]$ms, [
 # ---- device authorization grant (RFC 8628) ----
 
 function Save-Device($d) {
+    $hinted = ''; if ($d.hinted) { $hinted = $d.hinted }
     Write-Store 'device' ('{"device_code":"' + $d.device_code + '","user_code":"' + $d.user_code + '","uri":"' + $d.uri +
-        '","interval":' + $d.interval + ',"expires":' + $d.expires + ',"last_poll":' + $d.last_poll + ',"started":' + $d.started + '}')
+        '","interval":' + $d.interval + ',"expires":' + $d.expires + ',"last_poll":' + $d.last_poll + ',"started":' + $d.started +
+        ',"hinted":"' + $hinted + '"}')
 }
 
 function Read-Device {
@@ -242,9 +246,10 @@ function Read-Device {
     if (-not ($dc -is [string] -and $dc -cmatch $TOKEN_RX)) { $dc = '' }
     $uc = Get-Prop $o 'user_code'; if (-not ($uc -is [string] -and $uc -cmatch '^[0-9A-Za-z-]{1,32}$')) { $uc = '' }
     $u = Get-Prop $o 'uri'; if (-not ($u -is [string] -and $u -cmatch $URL_RX)) { $u = '' }
+    $hn = Get-Value (Get-Prop $o 'hinted'); if (-not $hn) { $hn = '' }
     return @{ device_code = $dc; user_code = $uc; uri = $u; interval = (Get-Int (Get-Prop $o 'interval') 5);
         expires = (Get-Int (Get-Prop $o 'expires') 0); last_poll = (Get-Int (Get-Prop $o 'last_poll') 0);
-        started = (Get-Int (Get-Prop $o 'started') 0) }
+        started = (Get-Int (Get-Prop $o 'started') 0); hinted = $hn }
 }
 
 function Test-OurUrl($u) { return ($u -is [string] -and $u -cmatch $URL_RX -and $u.StartsWith($BASE + '/', [StringComparison]::Ordinal)) }
@@ -252,6 +257,7 @@ function Test-OurUrl($u) { return ($u -is [string] -and $u -cmatch $URL_RX -and 
 # Start a flow: returns the device record (with user_code and uri) or $null.
 function Start-Device([string]$h) {
     $r = Invoke-Svc '/oauth/device_authorization' (New-FormContent @{ client_id = $CLIENTS[$h] }) '' $HOOK_MS $BODY_CAP
+    $script:LastStart = $r
     if ($null -eq $r -or $r.status -ne 200) { return $null }
     $o = ConvertFrom-Body $r
     $dc = Get-Prop $o 'device_code'; $uc = Get-Prop $o 'user_code'
@@ -261,7 +267,7 @@ function Start-Device([string]$h) {
     $now = Get-Now
     $iv = Get-Int (Get-Prop $o 'interval') 5; if ($iv -lt 0 -or $iv -gt 60) { $iv = 5 }
     $ex = Get-Int (Get-Prop $o 'expires_in') 600; if ($ex -lt 1 -or $ex -gt 3600) { $ex = 600 }
-    $d = @{ device_code = $dc; user_code = $uc; uri = $u; interval = $iv; expires = $now + $ex; last_poll = $now; started = $now }
+    $d = @{ device_code = $dc; user_code = $uc; uri = $u; interval = $iv; expires = $now + $ex; last_poll = $now; started = $now; hinted = '' }
     Save-Device $d
     try { Open-Browser $uf } catch { }
     return $d
@@ -281,6 +287,7 @@ function Step-Poll([string]$h, $d) {
         }
     }
     $err = Get-Prop $o 'error'
+    $script:LastPollError = $err
     $d.last_poll = $now
     if ($err -ceq 'slow_down') { $d.interval = [Math]::Min($d.interval + 5, 60) }
     if ($err -ceq 'expired_token' -or $err -ceq 'access_denied') { $d.device_code = ''; Save-Device $d; return 'ended' }
@@ -289,8 +296,10 @@ function Step-Poll([string]$h, $d) {
 }
 
 # Hook mode without a grant: poll a pending flow when its interval has passed; on a start event with no pending flow
-# and no automatic start in the last AUTO_START_EVERY seconds, start one. Returns @{ granted; line }.
-function Step-Device([string]$h, [bool]$start) {
+# and no automatic start in the last AUTO_START_EVERY seconds, start one. Within that window no new browser page, but
+# one line per conversation ($thread; once per window when the harness sends none) with the login command. Returns
+# @{ granted; line } (line JSON-escaped).
+function Step-Device([string]$h, [bool]$start, [string]$thread) {
     $d = Read-Device
     $now = Get-Now
     if ($d -and $d.device_code -and $now -lt $d.expires) {
@@ -298,11 +307,63 @@ function Step-Device([string]$h, [bool]$start) {
         return @{ granted = $false; line = '' }
     }
     if (-not $start) { return @{ granted = $false; line = '' } }
-    if ($d -and $now -lt $d.started + $AUTO_START_EVERY) { return @{ granted = $false; line = '' } }
+    if ($d -and $now -lt $d.started + $AUTO_START_EVERY) {
+        $seen = $thread; if (-not $seen) { $seen = '-' }
+        if ($d.hinted -ceq $seen -or ($seen -ceq '-' -and $d.hinted)) { return @{ granted = $false; line = '' } }
+        $d.hinted = $seen
+        Save-Device $d
+        $t = 'agent-services is not signed in: the last sign-in expired or was not finished. To sign in, run: ' + (Get-LoginCmd $h)
+        return @{ granted = $false; line = (Get-JsonInner $t) }
+    }
     $n = Start-Device $h
     if ($null -eq $n) { return @{ granted = $false; line = '' } }
     $line = 'agent-services is not signed in; a sign-in page opened in your browser; if not, open ' + $n.uri + ' and enter ' + $n.user_code
     return @{ granted = $false; line = $line }
+}
+
+# The text inside a JSON string (quotes and backslashes escaped; the texts here have no control characters).
+function Get-JsonInner([string]$s) { return $s.Replace('\', '\\').Replace('"', '\"') }
+
+# The sign-in command on Windows.
+function Get-LoginCmd([string]$h) {
+    if ($h -eq 'antigravity') { $p = '%USERPROFILE%\.gemini\config\plugins\agent-services\hooks\as.ps1' }
+    else { $p = '%USERPROFILE%\.cursor\plugins\local\agent-services\hooks\as.ps1' }
+    return 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + $p + '" login ' + $h
+}
+
+# The server's error code in an answer body, or ''.
+function Get-ErrorCode($r) {
+    $c = Get-Prop (ConvertFrom-Body $r) 'error'
+    if ($c -is [string] -and $c -cmatch '^[0-9A-Za-z_]{1,64}$') { return $c }
+    return ''
+}
+
+# Why a signed request (/hooks, /mcp) did not get its answer, as one plain sentence (as.sh reason_text). No answer, a
+# timeout or a 5xx: not reachable. 401: the sign-in ended (signed out, or a newer sign-in took the seat). 403/423: the
+# licence, the company or a service setting, by the server's error code.
+function Get-Reason([string]$h, $r) {
+    if ($null -eq $r) { return 'agent-services is not reachable' }
+    $st = $r.status
+    if ($st -eq 429) { return 'agent-services is busy (rate limited); try again in a minute' }
+    if ($st -ne 401 -and $st -ne 403 -and $st -ne 423) { return 'agent-services is not reachable' }
+    $code = Get-ErrorCode $r
+    if ($code -ceq 'license_inactive' -or $code -ceq 'no_license') { return 'agent-services refused this: the account has no active licence (' + $code + ')' }
+    if ($code -ceq 'org_paused') { return 'agent-services refused this: your company paused agent-services (org_paused)' }
+    if ($code -ceq 'not_in_plan') { return 'agent-services refused this: your plan does not include it (not_in_plan)' }
+    if ($st -eq 401 -and ($code -eq '' -or $code -ceq 'auth_required' -or $code -ceq 'invalid_token')) {
+        return 'agent-services is signed out here, or a newer sign-in took this seat; to sign in again, run: ' + (Get-LoginCmd $h)
+    }
+    if (-not $code) { $code = [string]$st }
+    return 'agent-services refused this because of a company or service setting (' + $code + ')'
+}
+
+# Why a sign-in request was refused (as.sh oauth_reason).
+function Get-OauthReason($r) {
+    if ($null -eq $r -or $r.status -ge 500) { return 'agent-services is not reachable; try again later.' }
+    if ($r.status -eq 200) { return 'the answer of agent-services could not be read; try again later.' }
+    if ($r.status -eq 429) { return 'agent-services is busy (rate limited); try again in a minute.' }
+    $code = Get-ErrorCode $r; if (-not $code) { $code = [string]$r.status }
+    return 'agent-services refused the sign-in (' + $code + '); try again later.'
 }
 
 function Get-ContextAnswer([string]$h, [string]$line) {
@@ -465,7 +526,7 @@ function Invoke-Hook([string]$h, [string]$e) {
         $f = Get-Fields $h $text
         $g = Get-FreshGrant $h
         if ($null -eq $g -and $null -eq (Get-Grant)) {
-            $step = Step-Device $h (Test-StartEvent $h $e)
+            $step = Step-Device $h (Test-StartEvent $h $e) ([string]$f.thread)
             if ($step.line) { $script:Answer = [Text.Encoding]::UTF8.GetBytes((Get-ContextAnswer $h $step.line)) }
             if (-not $step.granted) { return }
             $g = Get-Grant
@@ -475,42 +536,89 @@ function Invoke-Hook([string]$h, [string]$e) {
         foreach ($k in @('thread', 'turn', 'tool', 'model')) { if ($f[$k]) { $body += ',"' + $k + '":"' + $f[$k] + '"' } }
         $body += '}'
         $r = Invoke-Authed $h $g '/hooks' ([Text.Encoding]::UTF8.GetBytes($body)) $HOOK_MS $BODY_CAP
-        if ($r -and $r.status -eq 200) { $script:Answer = $r.body }
+        if ($r -and $r.status -eq 200) { $script:Answer = $r.body; return }
+        # a start event says why when the sign-in ended or the server refused it; no answer stays silent (fail open)
+        if ($r -and ($r.status -eq 401 -or $r.status -eq 403 -or $r.status -eq 423) -and (Test-StartEvent $h $e)) {
+            $script:Answer = [Text.Encoding]::UTF8.GetBytes((Get-ContextAnswer $h (Get-JsonInner (Get-Reason $h $r))))
+        }
     } catch { }
 }
 
-function Get-RpcError([string]$line) {
-    try { $o = $line | ConvertFrom-Json } catch { return $null }
-    # a notification (no top-level id) gets nothing; an id outside the value set is answered with id null
+# The JSON id of a request ('null' when outside the value set), or $null for a notification or a line that is not a
+# JSON object.
+function Get-RpcId($o) {
     if (-not ($o -is [Management.Automation.PSCustomObject])) { return $null }
     if (-not ($o.PSObject.Properties | Where-Object { $_.Name -ceq 'id' })) { return $null }
     $id = Get-Prop $o 'id'
-    if (($id -is [int] -or $id -is [long]) -and $id -ge 0) { $idj = [string]$id }
-    elseif ($id -is [string] -and $id -cmatch $VALUE_RX) { $idj = '"' + $id + '"' }
-    else { $idj = 'null' }
-    return '{"jsonrpc":"2.0","id":' + $idj + ',"error":{"code":-32000,"message":"agent-services is not reachable"}}'
+    if (($id -is [int] -or $id -is [long]) -and $id -ge 0) { return [string]$id }
+    if ($id -is [string] -and $id -cmatch $VALUE_RX) { return '"' + $id + '"' }
+    return 'null'
+}
+
+function Get-RpcError([string]$line, [string]$msg = 'agent-services is not reachable') {
+    try { $o = $line | ConvertFrom-Json } catch { return $null }
+    # a notification (no top-level id) gets nothing; an id outside the value set is answered with id null
+    $idj = Get-RpcId $o
+    if ($null -eq $idj) { return $null }
+    return '{"jsonrpc":"2.0","id":' + $idj + ',"error":{"code":-32000,"message":"' + (Get-JsonInner $msg) + '"}}'
+}
+
+# The bridge's own answer while there is no sign-in (as.sh signed_out_answer), so the harness keeps the server and its
+# tools work as soon as the user signs in (the stored sign-in is read again for every request): initialize and ping
+# answered here; tools/list offers `status` only, with listChanged (after the sign-in, the next answer from the server
+# is followed by notifications/tools/list_changed); a tool call and anything else get the login command.
+$script:LocalList = $false
+function Get-SignedOutAnswer([string]$h, [string]$line) {
+    try { $o = $line | ConvertFrom-Json } catch { return $null }
+    $idj = Get-RpcId $o
+    if ($null -eq $idj) { return $null }
+    $msg = Get-JsonInner ('agent-services is not signed in (or a newer sign-in took this seat). To sign in, run: ' +
+        (Get-LoginCmd $h) + ' - the tools work as soon as you are signed in, with no restart.')
+    $m = Get-Prop $o 'method'
+    if ($m -ceq 'initialize') {
+        $pv = Get-Prop (Get-Prop $o 'params') 'protocolVersion'
+        if (-not ($pv -ceq '2025-06-18' -or $pv -ceq '2025-03-26' -or $pv -ceq '2025-11-25')) { $pv = '2025-06-18' }
+        return '{"jsonrpc":"2.0","id":' + $idj + ',"result":{"protocolVersion":"' + $pv + '","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"agent-services","version":"0"},"instructions":"' + $msg + '"}}'
+    }
+    if ($m -ceq 'ping') { return '{"jsonrpc":"2.0","id":' + $idj + ',"result":{}}' }
+    if ($m -ceq 'tools/list') {
+        $script:LocalList = $true
+        return '{"jsonrpc":"2.0","id":' + $idj + ',"result":{"tools":[{"name":"status","description":"' + $msg + ' Call status to check again.","inputSchema":{"type":"object","properties":{}}}]}}'
+    }
+    if ($m -ceq 'tools/call') { return '{"jsonrpc":"2.0","id":' + $idj + ',"result":{"content":[{"type":"text","text":"' + $msg + '"}],"isError":true}}' }
+    return '{"jsonrpc":"2.0","id":' + $idj + ',"error":{"code":-32000,"message":"' + $msg + '"}}'
 }
 
 function Invoke-Bridge([string]$h) {
     if (-not $CLIENTS.ContainsKey($h)) { exit 1 }
     $script:Dir = Get-StoreDir $h
-    if ($null -eq (Get-Grant)) { exit 1 }
     $reader = New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding($false)))
     $stdout = [Console]::OpenStandardOutput()
     while ($null -ne ($line = $reader.ReadLine())) {
         if ($line.Trim().Length -eq 0) { continue }
         $r = $null
+        $out = $false
         try {
             $g = Get-FreshGrant $h
-            if ($g) { $r = Invoke-Authed $h $g '/mcp' ([Text.Encoding]::UTF8.GetBytes($line)) $MCP_MS $MCP_CAP }
+            if ($g) {
+                $r = Invoke-Authed $h $g '/mcp' ([Text.Encoding]::UTF8.GetBytes($line)) $MCP_MS $MCP_CAP
+                # a 401 whose refresh was refused (invalid_grant) dropped the stored sign-in: answer as signed out
+                if ($r -and $r.status -eq 401 -and $null -eq (Get-Grant)) { $out = $true }
+            } elseif ($null -eq (Get-Grant)) { $out = $true }
         } catch { $r = $null }
-        if ($r -and $r.status -eq 202) { continue }
-        if ($r -and $r.status -eq 200) {
+        if ($out) {
+            $so = $null
+            try { $so = Get-SignedOutAnswer $h $line } catch { }
+            if ($null -eq $so) { continue }
+            $a = [Text.Encoding]::UTF8.GetBytes($so + "`n")
+        } elseif ($r -and $r.status -eq 202) { continue }
+        elseif ($r -and $r.status -eq 200) {
             $t = [Text.Encoding]::UTF8.GetString($r.body).Replace("`r", '').Replace("`n", '')
             if ($t.Length -eq 0) { continue }
+            if ($script:LocalList) { $script:LocalList = $false; $t += "`n" + '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}' }
             $a = [Text.Encoding]::UTF8.GetBytes($t + "`n")
         } else {
-            $err = Get-RpcError $line
+            $err = Get-RpcError $line (Get-Reason $h $r)
             if ($null -eq $err) { continue }
             $a = [Text.Encoding]::UTF8.GetBytes($err + "`n")
         }
@@ -522,7 +630,7 @@ function Invoke-Bridge([string]$h) {
 
 function Invoke-Login([string]$h) {
     $d = Start-Device $h
-    if ($null -eq $d) { [Console]::Out.WriteLine('agent-services: the sign-in could not start; try again later.'); exit 1 }
+    if ($null -eq $d) { [Console]::Out.WriteLine('agent-services: the sign-in could not start: ' + (Get-OauthReason $script:LastStart)); exit 1 }
     [Console]::Out.WriteLine('agent-services: open ' + $d.uri + ' and enter ' + $d.user_code)
     while ((Get-Now) -lt $d.expires) {
         Start-Sleep -Seconds ([Math]::Max(1, $d.interval))
@@ -530,7 +638,11 @@ function Invoke-Login([string]$h) {
         if ($s -eq 'granted') { [Console]::Out.WriteLine('agent-services: signed in'); exit 0 }
         if ($s -eq 'ended') { break }
     }
-    [Console]::Out.WriteLine('agent-services: not signed in')
+    if ($script:LastPollError -ceq 'access_denied') {
+        [Console]::Out.WriteLine('agent-services: not signed in: the sign-in was denied, or the code was already used.')
+    } else {
+        [Console]::Out.WriteLine('agent-services: not signed in: the code expired before the sign-in finished; run the login command again.')
+    }
     exit 1
 }
 

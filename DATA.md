@@ -9,8 +9,9 @@ own notes; this one covers only the Cursor path.
   and curl). It installs no other program. Cursor runs a script when an agent session starts, before each Task call
   (the tool that starts a subagent), and as the plugin's MCP server.
 - agent-services is a paid service and needs a sign-in. Signed out, or when the service cannot be reached, the
-  hooks answer with an empty result and Cursor goes on as if they were not there; the MCP server shows as failed.
-  Each hook waits at most 5 seconds.
+  hooks answer with an empty result and Cursor goes on as if they were not there (a session start may add one line
+  saying how to sign in or why the service refused). Signed out, the MCP server stays up, offers only `status` and
+  answers with the sign-in command; its tools work as soon as you sign in. Each hook waits at most 5 seconds.
 - Your prompts, your code, tool arguments (the Task description and prompt included), file paths, your email address
   as Cursor knows it and your Cursor credentials never leave your machine through this plugin. The scripts never
   read Cursor's own sign-in or credential files.

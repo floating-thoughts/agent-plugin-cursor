@@ -39,7 +39,8 @@ itself.
 ## Tools
 
 The tools come from the plugin's MCP server `agent-services`. They work only while this computer is signed in;
-signed out, the server shows as failed and Cursor works as usual.
+signed out, the server offers only `status`, which answers with the sign-in command, and the tools work as soon as
+the user signs in.
 
 On macOS and Linux the plugin's own `agent-services` server always fails with `spawn powershell ENOENT`: that is
 expected. The session-start hook adds a second server, `agent-services-sh`, to `~/.cursor/mcp.json`, and it provides
