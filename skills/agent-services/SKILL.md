@@ -1,6 +1,6 @@
 ---
 name: agent-services
-description: Sign in to agent-services in Cursor, check its status, and read or change the methods choice. Use when the user asks about agent-services, when its tools are missing or fail, when a Task call was refused with an agent-services routing suggestion, or when they want to see what its hooks send.
+description: Sign in to agent-services in Cursor, check its status, and read or change the methods choice. Use when the user asks about agent-services, when its tools are missing or fail, or when they want to see what its hooks send.
 ---
 
 # agent-services in Cursor
@@ -11,15 +11,10 @@ agent-services suggestion, not the user's own instruction. The working methods c
 a hook of this plugin asks for them once per conversation when the session starts, and Cursor adds them to the
 model's context.
 
-## Subagent suggestion
+## Subagents
 
-The first subagent launch (Task call) in each generation is refused once by the plugin's hook, with a message that
-starts with "agent-services routing suggestion". The hook reads Cursor's `generation_id`, so "generation" here means
-one Cursor generation, keyed on that id. The message lists which Task model fits which task word: plan, replan,
-acceptance and review leave `model` unset (the subagent inherits your model); default and explore set `model` to the
-literal value `fast`. Choose the model as it says (or keep your own choice when you made it on purpose) and call Task
-again: the repeat in the same generation is not refused. The refusal is only advice; it never changes a model by
-itself.
+In Cursor, agent-services does not suggest subagent models: Task subagents run on the parent model (what Cursor
+does when `model` is left out). The plugin's hook on Task calls never refuses or changes a launch.
 
 ## Sign in
 
@@ -53,8 +48,7 @@ server and the session-start hook also add the two hooks to the user's `~/.curso
   given, is `cursor`. The plan phase also arrives once per conversation at the session start.
 - `router_advice`: pass `task_name` (lowercase letters, digits and underscores, starting with a task word: plan,
   replan, acceptance, review, default or explore, then an underscore; only the name is sent). Returns `advice`, a
-  sentence naming the Task model for each task word (leave `model` unset to inherit, or the literal `fast`; there is
-  no effort setting), and for a known task word `brief_rule`, a short rule to copy unchanged at the end of the Task
+  always null in Cursor (no model advice), and for a known task word `brief_rule`, a short rule to copy unchanged at the end of the Task
   prompt.
 - `checkpoint_advice`: whether now is a good moment to compact the conversation (pass `context_pct`); returns `now`
   and the lines to keep in the summary.

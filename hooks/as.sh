@@ -590,10 +590,12 @@ ensure_mcp_entry() {
 # ---- macOS and Linux: the agent-services hooks in Cursor's user-level hooks file ----
 # Cursor does not always load a plugin's hooks.json (an empty window ran none, field report 2026-12-02), while the
 # MCP server from ~/.cursor/mcp.json does start, and Cursor reloads ~/.cursor/hooks.json while it runs (Cursor hooks
-# docs). So the MCP bridge (`as.sh mcp cursor`) and a plugin sessionStart add the two hooks there, as
-# `sh '<HOME>/.cursor/plugins/local/agent-services/hooks/as.sh' cursor <event> user`, only when the plugin is installed
-# at that path. Same rules as ensure_mcp_entry: absent, written; a file that names agent-services/hooks/as.sh,
-# untouched; otherwise merged by a real JSON parser (other hooks kept), the first original kept as .bak-agent-services,
+# docs). So the MCP bridge (`as.sh mcp cursor`) and a plugin sessionStart add the sessionStart hook there, as
+# `sh '<HOME>/.cursor/plugins/local/agent-services/hooks/as.sh' cursor sessionStart user`, only when the plugin is
+# installed at that path. Since Cursor plugin 0.1.6 there is no preToolUse (Task) hook (the server answers it with {}):
+# an upgrade removes our own exact preToolUse entry (command = our user command) and nothing else, by the same rules.
+# Same rules as ensure_mcp_entry: absent, written; a file that names agent-services/hooks/as.sh (and no preToolUse
+# entry of ours), untouched; otherwise merged by a real JSON parser (other hooks kept), the first original kept as .bak-agent-services,
 # atomic move; a link, a non-regular file, a file that does not parse or has the wrong shape, or no merger: untouched.
 # No line for the model: the plugin's own hooks cover the window where this runs from a hook. Fails open.
 HOOKS_JXA='function run(a){ObjC.import("Foundation");
@@ -603,11 +605,11 @@ if(o===null||typeof o!=="object"||Array.isArray(o))throw new Error("shape");
 var h=o.hooks;if(h===undefined||h===null){h={};o.hooks=h}
 if(typeof h!=="object"||Array.isArray(h))throw new Error("shape");
 if(o.version===undefined||o.version===null)o.version=1;
-var add=[["sessionStart",{command:a[1],timeout:5}],["preToolUse",{command:a[2],matcher:"^Task$",timeout:5}]];
+var add=[["sessionStart",{command:a[1],timeout:5}]];
 for(var i=0;i<add.length;i++){var l=h[add[i][0]];if(l===undefined||l===null){l=[];h[add[i][0]]=l}
 if(!Array.isArray(l))throw new Error("shape");l.push(add[i][1])}return JSON.stringify(o,null,2)}'
 HOOKS_PY='import json, sys
-p, s, t = sys.argv[1:4]
+p, s = sys.argv[1:3]
 with open(p, encoding="utf-8-sig") as f:
     o = json.load(f)
 if not isinstance(o, dict):
@@ -619,13 +621,40 @@ if not isinstance(h, dict):
     sys.exit(1)
 if o.get("version") is None:
     o["version"] = 1
-for e, x in (("sessionStart", {"command": s, "timeout": 5}),
-             ("preToolUse", {"command": t, "matcher": "^Task$", "timeout": 5})):
+for e, x in (("sessionStart", {"command": s, "timeout": 5}),):
     if h.get(e) is None:
         h[e] = []
     if not isinstance(h[e], list):
         sys.exit(1)
     h[e].append(x)
+sys.stdout.buffer.write((json.dumps(o, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))'
+
+# the upgrade step: drop only the preToolUse entries whose command is exactly ours; an emptied preToolUse list (it held
+# only ours) is removed; every other key and hook kept; a file of the wrong shape is refused
+UNHOOK_JXA='function run(a){ObjC.import("Foundation");
+var s=$.NSString.stringWithContentsOfFileEncodingError(a[0],$.NSUTF8StringEncoding,null);
+if(s.isNil())throw new Error("read");var o=JSON.parse(s.js);
+if(o===null||typeof o!=="object"||Array.isArray(o))throw new Error("shape");
+var h=o.hooks;if(h===null||typeof h!=="object"||Array.isArray(h))throw new Error("shape");
+var l=h.preToolUse;if(!Array.isArray(l))throw new Error("shape");
+var k=l.filter(function(x){return !(x!==null&&typeof x==="object"&&x.command===a[1])});
+if(k.length===l.length)throw new Error("absent");if(k.length)h.preToolUse=k;else delete h.preToolUse;
+return JSON.stringify(o,null,2)}'
+UNHOOK_PY='import json, sys
+p, t = sys.argv[1:3]
+with open(p, encoding="utf-8-sig") as f:
+    o = json.load(f)
+h = o.get("hooks") if isinstance(o, dict) else None
+l = h.get("preToolUse") if isinstance(h, dict) else None
+if not isinstance(l, list):
+    sys.exit(1)
+k = [x for x in l if not (isinstance(x, dict) and x.get("command") == t)]
+if len(k) == len(l):
+    sys.exit(1)
+if k:
+    h["preToolUse"] = k
+else:
+    del h["preToolUse"]
 sys.stdout.buffer.write((json.dumps(o, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))'
 
 UH_CFG=''; UH_SCRIPT=''
@@ -642,18 +671,26 @@ ensure_user_hooks() {
   [ -f "$UH_SCRIPT" ] || return 0
   cfg=$UH_CFG; s=$(uh_command sessionStart); t=$(uh_command preToolUse)
   tmpf="$cfg.agent-services.$$.tmp"
-  fresh='{\n  "version": 1,\n  "hooks": {\n    "sessionStart": [\n      {"command": "%s", "timeout": 5}\n    ],\n    "preToolUse": [\n      {"command": "%s", "matcher": "^Task$", "timeout": 5}\n    ]\n  }\n}\n'
+  fresh='{\n  "version": 1,\n  "hooks": {\n    "sessionStart": [\n      {"command": "%s", "timeout": 5}\n    ]\n  }\n}\n'
   if [ ! -e "$cfg" ] && [ ! -L "$cfg" ]; then
     # shellcheck disable=SC2059
-    printf "$fresh" "$s" "$t" > "$tmpf" 2>/dev/null && mv -f "$tmpf" "$cfg" 2>/dev/null || rm -f "$tmpf"
+    printf "$fresh" "$s" > "$tmpf" 2>/dev/null && mv -f "$tmpf" "$cfg" 2>/dev/null || rm -f "$tmpf"
     return 0
   fi
   [ -f "$cfg" ] && [ ! -L "$cfg" ] || return 0
-  grep -q 'agent-services/hooks/as\.sh' "$cfg" 2>/dev/null && return 0
-  if ! grep -q '[^[:space:]]' "$cfg" 2>/dev/null; then
+  if grep -q -F "\"$t\"" "$cfg" 2>/dev/null; then
+    # upgrade from 0.1.5 or older: remove our own preToolUse entry (its exact JSON string); the result must parse
+    # into a file without it
+    if ! run_merger "$UNHOOK_JXA" "$UNHOOK_PY" "$cfg" "$t" > "$tmpf" || grep -q -F "\"$t\"" "$tmpf" \
+        || ! grep -q '[^[:space:]]' "$tmpf"; then
+      rm -f "$tmpf"; return 0
+    fi
+  elif grep -q 'agent-services/hooks/as\.sh' "$cfg" 2>/dev/null; then
+    return 0
+  elif ! grep -q '[^[:space:]]' "$cfg" 2>/dev/null; then
     # shellcheck disable=SC2059
-    printf "$fresh" "$s" "$t" > "$tmpf" 2>/dev/null || { rm -f "$tmpf"; return 0; }
-  elif ! run_merger "$HOOKS_JXA" "$HOOKS_PY" "$cfg" "$s" "$t" > "$tmpf" || ! grep -q -F "$s" "$tmpf"; then
+    printf "$fresh" "$s" > "$tmpf" 2>/dev/null || { rm -f "$tmpf"; return 0; }
+  elif ! run_merger "$HOOKS_JXA" "$HOOKS_PY" "$cfg" "$s" > "$tmpf" || ! grep -q -F "$s" "$tmpf"; then
     rm -f "$tmpf"; return 0
   fi
   { [ -e "$cfg.bak-agent-services" ] || cp -p "$cfg" "$cfg.bak-agent-services"; } 2>/dev/null \

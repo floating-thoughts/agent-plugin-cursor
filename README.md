@@ -1,6 +1,6 @@
 # agent-services for Cursor
 
-Working methods once per conversation, a model suggestion before subagents, and the agent-services tools for Cursor,
+Working methods once per conversation and the agent-services tools for Cursor,
 from the agent-services server. Needs an agent-services account. What the plugin sends and keeps: `DATA.md`.
 Licence: `LICENSE`.
 
@@ -68,9 +68,10 @@ home folder:
 
 Cursor does not always run a plugin's hooks on macOS and Linux (for example in a window with no folder open), while
 the `agent-services-sh` server starts in every window. So when that server starts, and at a session start, the
-plugin also adds its two hooks to your user hooks file `~/.cursor/hooks.json`, which Cursor reloads by itself:
-`sessionStart` and `preToolUse` (matcher `^Task$`, timeout 5), each running
-`sh '<home>/.cursor/plugins/local/agent-services/hooks/as.sh' cursor <event> user`. It does this only when the
+plugin also adds its hook to your user hooks file `~/.cursor/hooks.json`, which Cursor reloads by itself:
+`sessionStart` (timeout 5), running
+`sh '<home>/.cursor/plugins/local/agent-services/hooks/as.sh' cursor sessionStart user`. Since 0.1.6 there is no
+`preToolUse` hook; an earlier `preToolUse` entry of the plugin in that file is removed (nothing else is). It does this only when the
 plugin is installed at `~/.cursor/plugins/local/agent-services`, with the same rules as for `mcp.json` (create a
 missing file; leave a file that already names `agent-services/hooks/as.sh`; merge into other hooks, keeping them
 and a copy as `hooks.json.bak-agent-services`; change nothing when it cannot merge safely). Where both the plugin's
@@ -78,8 +79,7 @@ hooks and these run, the plugin's copy steps aside, so each hook fires once. To 
 
 ```
 {"version": 1, "hooks": {
-  "sessionStart": [{"command": "sh '~/.cursor/plugins/local/agent-services/hooks/as.sh' cursor sessionStart user", "timeout": 5}],
-  "preToolUse": [{"command": "sh '~/.cursor/plugins/local/agent-services/hooks/as.sh' cursor preToolUse user", "matcher": "^Task$", "timeout": 5}]}}
+  "sessionStart": [{"command": "sh '~/.cursor/plugins/local/agent-services/hooks/as.sh' cursor sessionStart user", "timeout": 5}]}}
 ```
 
 with `~` written out as your home folder. On a Mac or Linux machine where PowerShell is installed under the name
