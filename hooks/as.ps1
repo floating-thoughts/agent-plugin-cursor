@@ -336,10 +336,14 @@ function Get-Fields([string]$h, $text) {
         $f.tool = Get-Value (Get-Prop (Get-Prop $o 'toolCall') 'name')
         $f.model = Get-Value (Get-Prop $o 'modelName')
     } else {
+        # Cursor: the common schema has conversation_id and model; sessionStart also has session_id (the same value),
+        # and a Task call may carry a model in tool_input. The first of each pair wins.
         $f.thread = Get-Value (Get-Prop $o 'conversation_id')
+        if (-not $f.thread) { $f.thread = Get-Value (Get-Prop $o 'session_id') }
         $f.turn = Get-Value (Get-Prop $o 'generation_id')
         $f.tool = Get-Value (Get-Prop $o 'tool_name')
-        $f.model = Get-Value (Get-Prop (Get-Prop $o 'tool_input') 'model')
+        $f.model = Get-Value (Get-Prop $o 'model')
+        if (-not $f.model) { $f.model = Get-Value (Get-Prop (Get-Prop $o 'tool_input') 'model') }
     }
     return $f
 }

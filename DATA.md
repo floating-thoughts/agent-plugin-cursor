@@ -29,7 +29,7 @@ own notes; this one covers only the Cursor path.
 | While a sign-in is waiting, at most once per polling interval, from a hook call | `POST /oauth/token` | the client id and the device code |
 | About once an hour while signed in | `POST /oauth/token` (refresh) | the client id and the refresh token |
 | You run the `logout` command | `POST /oauth/revoke` | the client id and the refresh token |
-| Session start (hook sessionStart) and before each Task call (hook preToolUse, tool `Task` only) | `POST /hooks` | only these fields, each a short token of letters, digits and `._:-` (anything else is left out): the event name, the conversation id, the generation id, the tool name, and the model the Task call asks for when it names one |
+| Session start (hook sessionStart) and before each Task call (hook preToolUse, tool `Task` only) | `POST /hooks` | only these fields, each a short token of letters, digits and `._:-` (anything else is left out): the event name, the conversation id (or the session id, which Cursor gives the same value), the generation id, the tool name, and the model id Cursor reports (when it reports none, the model a Task call asks for) |
 | Cursor starts the MCP server and calls a tool | `POST /mcp` | the protocol messages Cursor sends: the tool name and the tool's arguments as the model filled them in (a task name, a work phase, counters, a fixed setup word) |
 
 Never sent: the prompt, the Task description or prompt, other tool arguments, workspace roots, the working directory,
@@ -60,6 +60,7 @@ request log line, the in-memory thread state and the daily counts above.
 | Windows: `%LOCALAPPDATA%\agent-services\cursor\` | the sign-in (refresh and access token), encrypted for your Windows user (DPAPI) |
 | macOS, Linux: `~/.local/state/agent-services/cursor/` (or under `$XDG_STATE_HOME`) | the sign-in, in a file only your user can read (mode 0600) |
 | macOS, Linux: `~/.cursor/mcp.json` | at a session start, the plugin adds one MCP server entry, `agent-services-sh`, that starts `hooks/as.sh` with `sh` (the plugin's own entry starts PowerShell). It creates the file when it is missing, merges the entry into an existing file after saving a copy as `mcp.json.bak-agent-services`, and leaves a file that already names an agent-services server, or that it cannot merge safely, unchanged. Nothing else in the file is read for any other purpose or sent anywhere |
+| macOS, Linux: `~/.cursor/hooks.json` | when the `agent-services-sh` server starts and at a session start, and only when the plugin is installed at `~/.cursor/plugins/local/agent-services`, the plugin adds its two hooks (sessionStart, and preToolUse for Task) as user hooks that run `hooks/as.sh` with `sh`, because Cursor does not load a plugin's hooks in every window. Same rules as for `mcp.json`: created when missing, merged into existing hooks (kept) after saving a copy as `hooks.json.bak-agent-services`, left unchanged when it already names `agent-services/hooks/as.sh` or cannot be merged safely. The plugin's own hooks read this file only to step aside when these entries are there. Nothing in it is sent anywhere |
 
 ## 4. What comes back
 
@@ -81,4 +82,5 @@ request log line, the in-memory thread state and the daily counts above.
 - Sign out: run the `logout` command (see `README.md`). It ends the sign-in on our server and deletes the local file.
   The sign-in also ends when you sign in elsewhere, when your company admin or we end it, or after 30 days unused.
 - Remove the plugin by deleting its folder (see `README.md`); then delete the sign-in folder of section 3 if you did
-  not sign out first. On macOS and Linux, also remove the `agent-services-sh` server from `~/.cursor/mcp.json`.
+  not sign out first. On macOS and Linux, also remove the `agent-services-sh` server from `~/.cursor/mcp.json` and
+the two agent-services hooks from `~/.cursor/hooks.json`.

@@ -21,8 +21,9 @@ Then restart Cursor or run **Developer: Reload Window**, and check that agent-se
 Requirements: Windows with Windows PowerShell 5.1 (built in), or macOS or Linux with `sh` and `curl`. Copying the
 folder and reloading Cursor is all on every system: each hook runs the Windows script, or the `sh` script where
 PowerShell is missing. On macOS and Linux the first session start also adds the tools' server entry for `sh` to
-your `~/.cursor/mcp.json` (see "macOS and Linux" below); Cursor may read that file before the hook runs, so the
-agent-services tools can appear only from the next session or after a reload.
+your `~/.cursor/mcp.json`, and that server adds the hooks to your `~/.cursor/hooks.json` (see "macOS and Linux"
+below); Cursor may read `mcp.json` before the hook runs, so the agent-services tools can appear only from the next
+session or after a reload.
 
 ## Sign in
 
@@ -63,12 +64,29 @@ home folder:
   "args": ["~/.cursor/plugins/local/agent-services/hooks/as.sh", "mcp", "cursor"]}}}
 ```
 
-On a Mac or Linux machine where PowerShell is installed under the name `powershell`, the hooks run the Windows
-script instead, which is not made for those systems; add the hooks by hand to `~/.cursor/hooks.json` there, with
-`sh ~/.cursor/plugins/local/agent-services/hooks/as.sh cursor <event>` as each command.
+Cursor does not always run a plugin's hooks on macOS and Linux (for example in a window with no folder open), while
+the `agent-services-sh` server starts in every window. So when that server starts, and at a session start, the
+plugin also adds its two hooks to your user hooks file `~/.cursor/hooks.json`, which Cursor reloads by itself:
+`sessionStart` and `preToolUse` (matcher `^Task$`, timeout 5), each running
+`sh '<home>/.cursor/plugins/local/agent-services/hooks/as.sh' cursor <event> user`. It does this only when the
+plugin is installed at `~/.cursor/plugins/local/agent-services`, with the same rules as for `mcp.json` (create a
+missing file; leave a file that already names `agent-services/hooks/as.sh`; merge into other hooks, keeping them
+and a copy as `hooks.json.bak-agent-services`; change nothing when it cannot merge safely). Where both the plugin's
+hooks and these run, the plugin's copy steps aside, so each hook fires once. To add them by hand instead:
+
+```
+{"version": 1, "hooks": {
+  "sessionStart": [{"command": "sh '~/.cursor/plugins/local/agent-services/hooks/as.sh' cursor sessionStart user", "timeout": 5}],
+  "preToolUse": [{"command": "sh '~/.cursor/plugins/local/agent-services/hooks/as.sh' cursor preToolUse user", "matcher": "^Task$", "timeout": 5}]}}
+```
+
+with `~` written out as your home folder. On a Mac or Linux machine where PowerShell is installed under the name
+`powershell`, the plugin's hooks run the Windows script, which is not made for those systems; the user hooks above
+still run the `sh` script.
 
 ## Uninstall
 
 Sign out first (`logout` above), then delete the folder `~/.cursor/plugins/local/agent-services` and reload Cursor.
-On macOS and Linux, then remove the `agent-services-sh` server from `~/.cursor/mcp.json` (after the folder is gone:
-a session started while the plugin is installed adds it again), and any entries you added by hand.
+On macOS and Linux, then remove the `agent-services-sh` server from `~/.cursor/mcp.json` and the two
+`agent-services` hooks from `~/.cursor/hooks.json` (after the folder is gone: a session started while the plugin is
+installed adds them again), and any entries you added by hand.
