@@ -129,12 +129,12 @@ data-binary = \"$esc\""
 # Flat fields of a JSON answer in $TMP/body as key=value lines (strings without quotes or backslashes, integers).
 answer_fields() {
   tr -d '\r\n' < "$TMP/body" | sed -n -E \
-    -e "h;s/.*[{,]$WS\"access_token\"$WS:$WS\"([0-9A-Za-z._~-]{1,512})\".*/access_token=\\1/p;g" \
-    -e "h;s/.*[{,]$WS\"refresh_token\"$WS:$WS\"([0-9A-Za-z._~-]{1,512})\".*/refresh_token=\\1/p;g" \
-    -e "h;s/.*[{,]$WS\"device_code\"$WS:$WS\"([0-9A-Za-z._~-]{1,512})\".*/device_code=\\1/p;g" \
+    -e "h;s/.*[{,]$WS\"access_token\"$WS:$WS\"([0-9A-Za-z._~-]+)\".*/access_token=\\1/p;g" \
+    -e "h;s/.*[{,]$WS\"refresh_token\"$WS:$WS\"([0-9A-Za-z._~-]+)\".*/refresh_token=\\1/p;g" \
+    -e "h;s/.*[{,]$WS\"device_code\"$WS:$WS\"([0-9A-Za-z._~-]+)\".*/device_code=\\1/p;g" \
     -e "h;s/.*[{,]$WS\"user_code\"$WS:$WS\"([0-9A-Za-z-]{1,32})\".*/user_code=\\1/p;g" \
-    -e "h;s/.*[{,]$WS\"verification_uri\"$WS:$WS\"([^\"\\\\]{1,512})\".*/verification_uri=\\1/p;g" \
-    -e "h;s/.*[{,]$WS\"verification_uri_complete\"$WS:$WS\"([^\"\\\\]{1,512})\".*/verification_uri_complete=\\1/p;g" \
+    -e "h;s/.*[{,]$WS\"verification_uri\"$WS:$WS\"([^\"\\\\]+)\".*/verification_uri=\\1/p;g" \
+    -e "h;s/.*[{,]$WS\"verification_uri_complete\"$WS:$WS\"([^\"\\\\]+)\".*/verification_uri_complete=\\1/p;g" \
     -e "h;s/.*[{,]$WS\"error\"$WS:$WS\"([0-9A-Za-z_]{1,64})\".*/error=\\1/p;g" \
     -e "h;s/.*[{,]$WS\"expires_in\"$WS:$WS([0-9]{1,12})$WS[,}].*/expires_in=\\1/p;g" \
     -e "h;s/.*[{,]$WS\"interval\"$WS:$WS([0-9]{1,12})$WS[,}].*/interval=\\1/p;g"
@@ -395,6 +395,101 @@ read_fields() {
   done < "$TMP/fields"
 }
 
+# ---- macOS and Linux: an MCP server entry for sh in the user's MCP file (Antigravity, Cursor) ----
+# The plugin's own MCP entry starts PowerShell (one command per server). At the session start the POSIX path adds a
+# second server under its own name, so it loads whichever way the harness ranks plugin and user entries:
+# antigravity ~/.gemini/config/mcp_config.json, cursor ~/.cursor/mcp.json. A file that already names an agent-services
+# server or this script is left as it is. A file that cannot be merged safely (no merger, not a JSON object, a link or
+# not a regular file) is never touched: the model gets one line instead. Any error here leaves the hook answer as it was.
+MCP_KEY='agent-services-sh'
+MCP_JXA='function run(a){ObjC.import("Foundation");
+var s=$.NSString.stringWithContentsOfFileEncodingError(a[0],$.NSUTF8StringEncoding,null);
+if(s.isNil())throw new Error("read");var o=JSON.parse(s.js);
+if(o===null||typeof o!=="object"||Array.isArray(o))throw new Error("shape");
+var m=o.mcpServers;if(m===undefined||m===null){m={};o.mcpServers=m}
+if(typeof m!=="object"||Array.isArray(m)||Object.prototype.hasOwnProperty.call(m,a[2]))throw new Error("shape");
+m[a[2]]={command:"sh",args:[a[1],"mcp",a[3]]};return JSON.stringify(o,null,2)}'
+MCP_PY='import json, sys
+p, s, k, h = sys.argv[1:5]
+with open(p, encoding="utf-8-sig") as f:
+    o = json.load(f)
+if not isinstance(o, dict):
+    sys.exit(1)
+if o.get("mcpServers") is None:
+    o["mcpServers"] = {}
+m = o["mcpServers"]
+if not isinstance(m, dict) or k in m:
+    sys.exit(1)
+m[k] = {"command": "sh", "args": [s, "mcp", h]}
+sys.stdout.buffer.write((json.dumps(o, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))'
+
+json_esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+
+# merge_mcp <file> <script path> <harness>: prints the merged JSON; fails when no safe merger runs or the file does
+# not parse. macOS: osascript (JavaScript for Automation, always there); python3 is not used there because its stub
+# can open an install dialog. Elsewhere: python3 when present.
+merge_mcp() {
+  case "$(uname -s 2>/dev/null)" in
+    Darwin) command -v osascript > /dev/null 2>&1 || return 1
+            osascript -l JavaScript -e "$MCP_JXA" "$1" "$2" "$MCP_KEY" "$3" 2>/dev/null ;;
+    *) command -v python3 > /dev/null 2>&1 || return 1
+       python3 -I -c "$MCP_PY" "$1" "$2" "$MCP_KEY" "$3" 2>/dev/null ;;
+  esac
+}
+
+# ensure_mcp_entry <harness>: prints nothing, or one JSON-escaped line for the model when the entry must be added by hand
+ensure_mcp_entry() {
+  case "${HOME:-}" in /*) ;; *) return 0 ;; esac
+  case "$HOME" in *[[:cntrl:]]*|*'"'*|*\\*) return 0 ;; esac
+  case "$1" in
+    antigravity) dir="$HOME/.gemini/config"; cfg="$dir/mcp_config.json"; script="$dir/plugins/agent-services/hooks/as.sh" ;;
+    cursor) dir="$HOME/.cursor"; cfg="$dir/mcp.json"; script="$dir/plugins/local/agent-services/hooks/as.sh" ;;
+    *) return 0 ;;
+  esac
+  entry="\"$MCP_KEY\": {\"command\": \"sh\", \"args\": [\"$script\", \"mcp\", \"$1\"]}"
+  tmpf="$cfg.agent-services.$$.tmp"
+  if [ ! -e "$cfg" ] && [ ! -L "$cfg" ]; then
+    mkdir -p "$dir" 2>/dev/null || return 0
+    printf '{\n  "mcpServers": {\n    %s\n  }\n}\n' "$entry" > "$tmpf" 2>/dev/null && mv -f "$tmpf" "$cfg" 2>/dev/null \
+      || rm -f "$tmpf"
+    return 0
+  fi
+  if [ -f "$cfg" ] && [ ! -L "$cfg" ]; then
+    grep -q -e '"agent-services' -e 'hooks/as\.sh' "$cfg" 2>/dev/null && return 0
+    if ! grep -q '[^[:space:]]' "$cfg" 2>/dev/null; then
+      printf '{\n  "mcpServers": {\n    %s\n  }\n}\n' "$entry" > "$tmpf" 2>/dev/null || { rm -f "$tmpf"; return 0; }
+    elif ! merge_mcp "$cfg" "$script" "$1" > "$tmpf" || ! grep -q "$MCP_KEY" "$tmpf"; then
+      rm -f "$tmpf"; tmpf=''
+    fi
+    if [ -n "$tmpf" ]; then
+      { [ -e "$cfg.bak-agent-services" ] || cp -p "$cfg" "$cfg.bak-agent-services"; } 2>/dev/null \
+        && mv -f "$tmpf" "$cfg" 2>/dev/null && return 0
+      rm -f "$tmpf"
+    fi
+  fi
+  json_esc "agent-services: for its tools on macOS or Linux, add this server under \"mcpServers\" in $cfg, then start a new session: {$entry}"
+}
+
+# add_mcp_hint: puts MCP_HINT in front of the hook answer (a fresh context answer when there is none or it is {})
+MCP_HINT=''
+add_mcp_hint() {
+  [ -n "$MCP_HINT" ] || return 0
+  mk_tmp || return 0
+  if [ -n "$ANSWER" ] && [ -f "$ANSWER" ] && [ "$(tr -d ' \t\r\n' < "$ANSWER")" != '{}' ]; then
+    case "$HARNESS" in
+      antigravity) pre='{"injectSteps":['
+                   sep=','; [ "$(tail -c +17 "$ANSWER" | head -c 1)" = ']' ] && sep=''
+                   add="{\"systemMessage\":{\"systemMessage\":\"$MCP_HINT\"}}$sep" ;;
+      *) pre='{"additional_context":"'; add="$MCP_HINT\\n" ;;
+    esac
+    [ "$(head -c ${#pre} "$ANSWER")" = "$pre" ] || return 0
+    { printf '%s%s' "$pre" "$add"; tail -c +$((${#pre} + 1)) "$ANSWER"; } > "$TMP/hinted" || return 0
+  else
+    context_answer "$HARNESS" "$MCP_HINT" > "$TMP/hinted" || return 0
+  fi
+  ANSWER="$TMP/hinted"
+}
+
 # ---- modes ----
 
 ANSWER=''   # file to print instead of the neutral answer
@@ -510,5 +605,9 @@ trap finish_hook INT TERM HUP
 pick_clock
 [ "$MS_CMD" = s ] && HOOK_BUDGET_MS=3000   # whole seconds: the start is rounded down, so leave out the lost second
 HOOK_END=$(($(now_ms) + HOOK_BUDGET_MS))
+case "$HARNESS:$EVENT" in
+  antigravity:SessionStart|cursor:sessionStart) MCP_HINT=$(ensure_mcp_entry "$HARNESS" 2>/dev/null) || MCP_HINT='' ;;
+esac
 hook_main
+add_mcp_hint 2>/dev/null
 finish_hook

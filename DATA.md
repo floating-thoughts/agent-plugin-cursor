@@ -59,6 +59,7 @@ request log line, the in-memory thread state and the daily counts above.
 | `~/.cursor/plugins/local/agent-services` (or where Cursor installed the plugin) | the plugin files |
 | Windows: `%LOCALAPPDATA%\agent-services\cursor\` | the sign-in (refresh and access token), encrypted for your Windows user (DPAPI) |
 | macOS, Linux: `~/.local/state/agent-services/cursor/` (or under `$XDG_STATE_HOME`) | the sign-in, in a file only your user can read (mode 0600) |
+| macOS, Linux: `~/.cursor/mcp.json` | at a session start, the plugin adds one MCP server entry, `agent-services-sh`, that starts `hooks/as.sh` with `sh` (the plugin's own entry starts PowerShell). It creates the file when it is missing, merges the entry into an existing file after saving a copy as `mcp.json.bak-agent-services`, and leaves a file that already names an agent-services server, or that it cannot merge safely, unchanged. Nothing else in the file is read for any other purpose or sent anywhere |
 
 ## 4. What comes back
 
@@ -80,4 +81,4 @@ request log line, the in-memory thread state and the daily counts above.
 - Sign out: run the `logout` command (see `README.md`). It ends the sign-in on our server and deletes the local file.
   The sign-in also ends when you sign in elsewhere, when your company admin or we end it, or after 30 days unused.
 - Remove the plugin by deleting its folder (see `README.md`); then delete the sign-in folder of section 3 if you did
-  not sign out first.
+  not sign out first. On macOS and Linux, also remove the `agent-services-sh` server from `~/.cursor/mcp.json`.

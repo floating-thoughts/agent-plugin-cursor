@@ -18,9 +18,11 @@ Then restart Cursor or run **Developer: Reload Window**, and check that agent-se
 **Customize**. Local plugins load in the Cursor editor and the Cursor CLI. In a company where the admin turned
 **Allow Local Plugin Imports** off, ask the admin.
 
-Requirements: Windows with Windows PowerShell 5.1 (built in), or macOS or Linux with `sh` and `curl`. The hooks and
-the MCP server entry shipped in `hooks/hooks.json` and `mcp.json` start the Windows script; on macOS and Linux they
-fail and Cursor goes on unchanged, so add the POSIX entries from the section below.
+Requirements: Windows with Windows PowerShell 5.1 (built in), or macOS or Linux with `sh` and `curl`. Copying the
+folder and reloading Cursor is all on every system: each hook runs the Windows script, or the `sh` script where
+PowerShell is missing. On macOS and Linux the first session start also adds the tools' server entry for `sh` to
+your `~/.cursor/mcp.json` (see "macOS and Linux" below); Cursor may read that file before the hook runs, so the
+agent-services tools can appear only from the next session or after a reload.
 
 ## Sign in
 
@@ -38,25 +40,31 @@ newest sign-in wins.
 
 ## macOS and Linux
 
-Cursor takes one command per hook and per MCP server, so the shipped entries run PowerShell. On macOS or Linux, add
-these to your user hooks file `~/.cursor/hooks.json` (merge them into an existing file):
+The hook commands in `hooks/hooks.json` start PowerShell and fall back to `sh hooks/as.sh` when PowerShell is not
+found, so the hooks need no setup. Cursor takes one command per MCP server, so the plugin's own entry in `mcp.json`
+runs PowerShell; the session-start hook adds a second server, `agent-services-sh`, to `~/.cursor/mcp.json`:
+
+- no file yet: it creates the file with that one server, the home folder written out;
+- a file that already names an `agent-services` server or the `hooks/as.sh` script: it leaves the file as it is;
+- a file with other content: it merges the server in (with `osascript` on macOS, `python3` on Linux), keeps a copy
+  of the old file as `mcp.json.bak-agent-services` and replaces the file in one step;
+- when it cannot merge safely (no `python3` on Linux, a file that is not a JSON object, a link), it changes nothing
+  and the session start tells the model the exact entry to add.
+
+To add it by hand instead, put this server under `mcpServers` in `~/.cursor/mcp.json`, with `~` written out as your
+home folder:
 
 ```
-{"version": 1, "hooks": {
-  "sessionStart": [{"command": "sh ~/.cursor/plugins/local/agent-services/hooks/as.sh cursor sessionStart", "timeout": 5}],
-  "preToolUse": [{"command": "sh ~/.cursor/plugins/local/agent-services/hooks/as.sh cursor preToolUse", "matcher": "^Task$", "timeout": 5}]}}
-```
-
-and this server to `~/.cursor/mcp.json`:
-
-```
-{"mcpServers": {"agent-services": {"command": "sh",
+{"mcpServers": {"agent-services-sh": {"command": "sh",
   "args": ["~/.cursor/plugins/local/agent-services/hooks/as.sh", "mcp", "cursor"]}}}
 ```
 
-with `~` written out as your home folder.
+On a Mac or Linux machine where PowerShell is installed under the name `powershell`, the hooks run the Windows
+script instead, which is not made for those systems; add the hooks by hand to `~/.cursor/hooks.json` there, with
+`sh ~/.cursor/plugins/local/agent-services/hooks/as.sh cursor <event>` as each command.
 
 ## Uninstall
 
-Sign out first (`logout` above), then delete the folder `~/.cursor/plugins/local/agent-services` (and the entries you
-added on macOS or Linux) and reload Cursor.
+Sign out first (`logout` above), then delete the folder `~/.cursor/plugins/local/agent-services` and reload Cursor.
+On macOS and Linux, then remove the `agent-services-sh` server from `~/.cursor/mcp.json` (after the folder is gone:
+a session started while the plugin is installed adds it again), and any entries you added by hand.
