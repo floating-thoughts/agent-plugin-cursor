@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File hooks/as.ps1 cursor sessionStart",
+        "timeout": 5
+      }
+    ],
+    "preToolUse": [
+      {
+        "command": "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File hooks/as.ps1 cursor preToolUse",
+        "matcher": "^Task$",
+        "timeout": 5
+      }
+    ]
+  }
+}

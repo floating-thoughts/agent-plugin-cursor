@@ -1,0 +1,441 @@
+#!/bin/sh
+# agent-services hook script for POSIX sh + curl (Antigravity, Cursor). Same behaviour as as.ps1.
+#   as.sh <harness> <event>         hook mode: prints the server's answer or the neutral answer, always exit 0
+#   as.sh mcp <harness>             stdio MCP bridge to POST /mcp
+#   as.sh login|logout|status <harness>
+# Tokens reach curl only through its standard input (curl -K -, written by the printf builtin): never on a command
+# line, in a URL, in output or in a log. The base URL is a constant on purpose (no environment or argument override).
+set -u
+umask 077
+LC_ALL=C
+export LC_ALL
+
+BASE='https://svc.yzcanadianholdings.com'
+STDIN_CAP=1048576
+BODY_CAP=65536
+MCP_CAP=4194304
+HOOK_S=3
+MCP_S=30
+LOCK_STALE=10
+AUTO_START_EVERY=43200
+WS='[[:space:]]*'
+VAL='("[0-9A-Za-z._:-]{1,128}"|[0-9]{1,20})'
+
+open_browser() { case "$(uname -s 2>/dev/null)" in Darwin) open "$1" ;; *) xdg-open "$1" ;; esac >/dev/null 2>&1 & }
+
+# Neutral answer per harness and event. antigravity: {} everywhere except PreToolUse/PostToolUse, where agy 1.5.16
+# treats {} as a deny (live probe 2026-11-29), so nothing is printed there. cursor: {} everywhere, pending the C0 probe.
+neutral() {
+  case "$1:$2" in
+    antigravity:PreToolUse|antigravity:PostToolUse) printf '' ;;
+    *) printf '{}' ;;
+  esac
+}
+
+# Events where the harness accepts context for the model and a sign-in may start.
+is_start_event() {
+  case "$1:$2" in
+    antigravity:SessionStart|antigravity:PreInvocation|cursor:sessionStart) return 0 ;;
+  esac
+  return 1
+}
+
+client_of() {
+  case "$1" in
+    antigravity) printf 'agent-services-agy' ;;
+    cursor) printf 'agent-services-cursor' ;;
+    *) return 1 ;;
+  esac
+}
+
+is_token() { case "$1" in ''|*[!0-9A-Za-z._~-]*) return 1 ;; esac; [ "${#1}" -le 512 ]; }
+is_value() { case "$1" in ''|*[!0-9A-Za-z._:-]*) return 1 ;; esac; [ "${#1}" -le 128 ]; }
+is_int() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "${#1}" -le 12 ]; }
+is_code() { case "$1" in ''|*[!0-9A-Za-z-]*) return 1 ;; esac; [ "${#1}" -le 32 ]; }
+is_our_url() {
+  case "$1" in ''|*[!0-9A-Za-z._~:/?\&=%#+-]*) return 1 ;; esac
+  [ "${#1}" -le 512 ] || return 1
+  case "$1" in "$BASE"/*) return 0 ;; esac
+  return 1
+}
+
+TMP=''
+cleanup() { [ -n "$TMP" ] && rm -rf "$TMP"; TMP=''; }
+mk_tmp() { [ -n "$TMP" ] || TMP=$(mktemp -d 2>/dev/null) || TMP=''; [ -n "$TMP" ]; }
+
+# ---- store: mode 0600 files of key=value lines ----
+
+DIR=''
+store_dir() {
+  base=${XDG_STATE_HOME:-}
+  [ -n "$base" ] || { [ -n "${HOME:-}" ] || return 1; base="$HOME/.local/state"; }
+  DIR="$base/agent-services/$1"
+  [ -d "$DIR" ] || mkdir -p "$DIR" 2>/dev/null || return 1
+}
+
+# store_get <file> <key>: prints the value
+store_get() {
+  [ -f "$DIR/$1" ] || return 1
+  while IFS='=' read -r k v || [ -n "$k" ]; do
+    [ "$k" = "$2" ] && { printf '%s' "$v"; return 0; }
+  done < "$DIR/$1"
+  return 1
+}
+
+# store_put <file>: writes standard input atomically
+store_put() { cat > "$DIR/$1.$$.tmp" && chmod 600 "$DIR/$1.$$.tmp" && mv -f "$DIR/$1.$$.tmp" "$DIR/$1"; }
+
+G_ACCESS=''; G_REFRESH=''; G_EXPIRES=0
+load_grant() {
+  G_ACCESS=$(store_get grant access) || G_ACCESS=''
+  G_REFRESH=$(store_get grant refresh) || G_REFRESH=''
+  G_EXPIRES=$(store_get grant expires) || G_EXPIRES=0
+  is_int "$G_EXPIRES" || G_EXPIRES=0
+  is_token "$G_ACCESS" && is_token "$G_REFRESH" && return 0
+  G_ACCESS=''; G_REFRESH=''; G_EXPIRES=0
+  return 1
+}
+save_grant() { printf 'access=%s\nrefresh=%s\nexpires=%s\n' "$1" "$2" "$3" | store_put grant; }
+
+# ---- HTTP: request_ <path> <seconds> <cap> <content-type> <curl config text (headers, data)> ----
+# The config text reaches curl's standard input through the printf builtin (no command line, no file).
+# Sets STATUS (000 on any error) and leaves the body in $TMP/body.
+
+STATUS=000
+request_() {
+  STATUS=000
+  mk_tmp || return 1
+  rm -f "$TMP/body"
+  STATUS=$(printf '%s\n' "$5" | curl -q -sS -X POST --max-time "$2" --max-filesize "$3" -H "Content-Type: $4" \
+    -o "$TMP/body" -w '%{http_code}' -K - "$BASE$1" 2>/dev/null) || STATUS=000
+  [ -f "$TMP/body" ] || : > "$TMP/body"
+  size=$(wc -c < "$TMP/body" | tr -d ' ')
+  [ "$size" -le "$3" ] || STATUS=000
+  case "$STATUS" in [0-9][0-9][0-9]) ;; *) STATUS=000 ;; esac
+}
+
+# form_post <path> <form data of token-safe values>
+form_post() { request_ "$1" "$HOOK_S" "$BODY_CAP" 'application/x-www-form-urlencoded' "data = \"$2\""; }
+
+# json_post <path> <seconds> <cap> <access token> <file with the JSON body>
+json_post() {
+  esc=$(sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' "$5" | tr -d '\r\n')
+  request_ "$1" "$2" "$3" 'application/json' "header = \"Authorization: Bearer $4\"
+data-binary = \"$esc\""
+}
+
+# Flat fields of a JSON answer in $TMP/body as key=value lines (strings without quotes or backslashes, integers).
+answer_fields() {
+  tr -d '\r\n' < "$TMP/body" | sed -n -E \
+    -e "h;s/.*[{,]$WS\"access_token\"$WS:$WS\"([0-9A-Za-z._~-]{1,512})\".*/access_token=\\1/p;g" \
+    -e "h;s/.*[{,]$WS\"refresh_token\"$WS:$WS\"([0-9A-Za-z._~-]{1,512})\".*/refresh_token=\\1/p;g" \
+    -e "h;s/.*[{,]$WS\"device_code\"$WS:$WS\"([0-9A-Za-z._~-]{1,512})\".*/device_code=\\1/p;g" \
+    -e "h;s/.*[{,]$WS\"user_code\"$WS:$WS\"([0-9A-Za-z-]{1,32})\".*/user_code=\\1/p;g" \
+    -e "h;s/.*[{,]$WS\"verification_uri\"$WS:$WS\"([^\"\\\\]{1,512})\".*/verification_uri=\\1/p;g" \
+    -e "h;s/.*[{,]$WS\"verification_uri_complete\"$WS:$WS\"([^\"\\\\]{1,512})\".*/verification_uri_complete=\\1/p;g" \
+    -e "h;s/.*[{,]$WS\"error\"$WS:$WS\"([0-9A-Za-z_]{1,64})\".*/error=\\1/p;g" \
+    -e "h;s/.*[{,]$WS\"expires_in\"$WS:$WS([0-9]{1,12})$WS[,}].*/expires_in=\\1/p;g" \
+    -e "h;s/.*[{,]$WS\"interval\"$WS:$WS([0-9]{1,12})$WS[,}].*/interval=\\1/p;g"
+}
+
+A_access_token=''; A_refresh_token=''; A_device_code=''; A_user_code=''; A_verification_uri=''
+A_verification_uri_complete=''; A_error=''; A_expires_in=''; A_interval=''
+read_answer() {
+  A_access_token=''; A_refresh_token=''; A_device_code=''; A_user_code=''; A_verification_uri=''
+  A_verification_uri_complete=''; A_error=''; A_expires_in=''; A_interval=''
+  answer_fields > "$TMP/fields" 2>/dev/null || return 0
+  while IFS='=' read -r k v || [ -n "$k" ]; do
+    case "$k" in
+      access_token) A_access_token=$v ;;
+      refresh_token) A_refresh_token=$v ;;
+      device_code) A_device_code=$v ;;
+      user_code) A_user_code=$v ;;
+      verification_uri) A_verification_uri=$v ;;
+      verification_uri_complete) A_verification_uri_complete=$v ;;
+      error) A_error=$v ;;
+      expires_in) A_expires_in=$v ;;
+      interval) A_interval=$v ;;
+    esac
+  done < "$TMP/fields"
+}
+
+now_s() { date +%s; }
+
+# ---- refresh under a lock directory (mkdir is atomic; stale after LOCK_STALE seconds) ----
+
+lock_age() {
+  # seconds since the lock directory was made (from the stamp file written inside it)
+  t=$(cat "$DIR/grant.lock/t" 2>/dev/null) || t=''
+  is_int "$t" || { printf '0'; return; }
+  printf '%s' $(( $(now_s) - t ))
+}
+
+refresh_grant() {
+  old=$G_ACCESS
+  tries=0
+  while ! mkdir "$DIR/grant.lock" 2>/dev/null; do
+    if [ -d "$DIR/grant.lock" ] && [ "$(lock_age)" -gt "$LOCK_STALE" ]; then rm -rf "$DIR/grant.lock"; continue; fi
+    if load_grant && [ "$G_ACCESS" != "$old" ] && [ "$G_EXPIRES" -gt "$(now_s)" ]; then return 0; fi
+    tries=$((tries + 1))
+    [ "$tries" -lt 30 ] || return 1
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  now_s > "$DIR/grant.lock/t"
+  rc=1
+  if load_grant; then
+    if [ "$G_ACCESS" != "$old" ] && [ "$G_EXPIRES" -gt "$(now_s)" ]; then
+      rc=0
+    else
+      form_post /oauth/token "grant_type=refresh_token&refresh_token=$G_REFRESH&client_id=$CLIENT"
+      read_answer
+      if [ "$STATUS" = 200 ] && is_token "$A_access_token"; then
+        is_token "$A_refresh_token" || A_refresh_token=$G_REFRESH
+        is_int "$A_expires_in" || A_expires_in=3600
+        save_grant "$A_access_token" "$A_refresh_token" $(( $(now_s) + A_expires_in - 30 )) && load_grant && rc=0
+      elif [ "$STATUS" = 400 ] && [ "$A_error" = invalid_grant ]; then
+        rm -f "$DIR/grant"
+      fi
+    fi
+  fi
+  rm -rf "$DIR/grant.lock"
+  [ "$rc" = 0 ] || { G_ACCESS=''; G_REFRESH=''; G_EXPIRES=0; }
+  return "$rc"
+}
+
+fresh_grant() {
+  load_grant || return 1
+  [ "$G_EXPIRES" -le "$(now_s)" ] || return 0
+  refresh_grant
+}
+
+# authed_post <path> <seconds> <cap> <body file>: bearer; on 401 refresh once and retry
+authed_post() {
+  json_post "$1" "$2" "$3" "$G_ACCESS" "$4"
+  if [ "$STATUS" = 401 ] && refresh_grant; then json_post "$1" "$2" "$3" "$G_ACCESS" "$4"; fi
+}
+
+# ---- device authorization grant (RFC 8628) ----
+
+D_code=''; D_user=''; D_uri=''; D_interval=5; D_expires=0; D_last=0; D_started=0
+load_device() {
+  D_code=$(store_get device device_code) || D_code=''
+  is_token "$D_code" || D_code=''
+  D_user=$(store_get device user_code) || D_user=''
+  D_uri=$(store_get device uri) || D_uri=''
+  for k in interval expires last_poll started; do
+    v=$(store_get device "$k") || v=0
+    is_int "$v" || v=0
+    case "$k" in interval) D_interval=$v ;; expires) D_expires=$v ;; last_poll) D_last=$v ;; started) D_started=$v ;; esac
+  done
+  [ -f "$DIR/device" ]
+}
+save_device() {
+  printf 'device_code=%s\nuser_code=%s\nuri=%s\ninterval=%s\nexpires=%s\nlast_poll=%s\nstarted=%s\n' \
+    "$D_code" "$D_user" "$D_uri" "$D_interval" "$D_expires" "$D_last" "$D_started" | store_put device
+}
+
+start_device() {
+  form_post /oauth/device_authorization "client_id=$CLIENT"
+  [ "$STATUS" = 200 ] || return 1
+  read_answer
+  is_token "$A_device_code" && is_code "$A_user_code" && is_our_url "$A_verification_uri" || return 1
+  is_our_url "$A_verification_uri_complete" || A_verification_uri_complete=$A_verification_uri
+  now=$(now_s)
+  iv=$A_interval; { is_int "$iv" && [ "$iv" -le 60 ]; } || iv=5
+  ex=$A_expires_in; { is_int "$ex" && [ "$ex" -ge 1 ] && [ "$ex" -le 3600 ]; } || ex=600
+  D_code=$A_device_code; D_user=$A_user_code; D_uri=$A_verification_uri; D_interval=$iv
+  D_expires=$((now + ex)); D_last=$now; D_started=$now
+  save_device || return 1
+  open_browser "$A_verification_uri_complete"
+  return 0
+}
+
+# poll_device: sets POLL to granted, pending or ended
+POLL=pending
+poll_device() {
+  now=$(now_s)
+  form_post /oauth/token "grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code=$D_code&client_id=$CLIENT"
+  read_answer
+  if [ "$STATUS" = 200 ] && is_token "$A_access_token" && is_token "$A_refresh_token"; then
+    is_int "$A_expires_in" || A_expires_in=3600
+    save_grant "$A_access_token" "$A_refresh_token" $((now + A_expires_in - 30))
+    rm -f "$DIR/device"
+    POLL=granted
+    return
+  fi
+  D_last=$now
+  [ "$A_error" = slow_down ] && { D_interval=$((D_interval + 5)); [ "$D_interval" -le 60 ] || D_interval=60; }
+  if [ "$A_error" = expired_token ] || [ "$A_error" = access_denied ]; then
+    D_code=''; save_device; POLL=ended; return
+  fi
+  save_device
+  POLL=pending
+}
+
+# step_device <start 0|1>: sets STEP_GRANTED (0|1) and STEP_LINE
+STEP_GRANTED=0; STEP_LINE=''
+step_device() {
+  STEP_GRANTED=0; STEP_LINE=''
+  have=1; load_device || have=0
+  now=$(now_s)
+  if [ "$have" = 1 ] && [ -n "$D_code" ] && [ "$now" -lt "$D_expires" ]; then
+    if [ "$now" -ge $((D_last + D_interval)) ]; then poll_device; [ "$POLL" = granted ] && STEP_GRANTED=1; fi
+    return
+  fi
+  [ "$1" = 1 ] || return
+  if [ "$have" = 1 ] && [ "$now" -lt $((D_started + AUTO_START_EVERY)) ]; then return; fi
+  start_device || return
+  STEP_LINE="agent-services is not signed in; a sign-in page opened in your browser; if not, open $D_uri and enter $D_user"
+}
+
+context_answer() {
+  case "$1" in
+    antigravity) printf '{"injectSteps":[{"systemMessage":{"systemMessage":"%s"}}]}' "$2" ;;
+    *) printf '{"additional_context":"%s"}' "$2" ;;
+  esac
+}
+
+# ---- fields: only named keys; the raw text is never searched (lastUserInput is in every agy payload) ----
+# A key counts only right after "{" or "," (a quote inside a JSON string is always escaped, so prompt text cannot
+# fake one); a value counts only as a whole string of the value set or a bare integer.
+
+field_script() {
+  case "$1" in
+    antigravity) t=conversationId; u=invocationNum; o=toolCall; n=name; m=modelName ;;
+    *) t=conversation_id; u=generation_id; o=tool_name; n=''; m='' ;;
+  esac
+  printf '%s\n' "h;s/.*[{,]$WS\"$t\"$WS:$WS$VAL$WS[,}].*/thread=\\1/p;g"
+  printf '%s\n' "h;s/.*[{,]$WS\"$u\"$WS:$WS$VAL$WS[,}].*/turn=\\1/p;g"
+  if [ "$1" = antigravity ]; then
+    printf '%s\n' "h;s/.*[{,]$WS\"$o\"$WS:$WS\\{(([^{}]|\\{[^{}]*\\})*,)?$WS\"$n\"$WS:$WS$VAL$WS[,}].*/tool=\\3/p;g"
+    printf '%s\n' "h;s/.*[{,]$WS\"$m\"$WS:$WS$VAL$WS[,}].*/model=\\1/p;g"
+  else
+    printf '%s\n' "h;s/.*[{,]$WS\"$o\"$WS:$WS$VAL$WS[,}].*/tool=\\1/p;g"
+    printf '%s\n' "h;s/.*[{,]$WS\"tool_input\"$WS:$WS\\{(([^{}]|\\{[^{}]*\\})*,)?$WS\"model\"$WS:$WS$VAL$WS[,}].*/model=\\3/p;g"
+  fi
+}
+
+F_thread=''; F_turn=''; F_tool=''; F_model=''
+read_fields() {
+  [ -s "$TMP/in" ] || return 0
+  field_script "$1" > "$TMP/script"
+  tr -d '\r\n' < "$TMP/in" | sed -n -E -f "$TMP/script" > "$TMP/fields" 2>/dev/null || return 0
+  while IFS='=' read -r k v || [ -n "$k" ]; do
+    v=${v#\"}; v=${v%\"}
+    is_value "$v" || continue
+    case "$k" in thread) F_thread=$v ;; turn) F_turn=$v ;; tool) F_tool=$v ;; model) F_model=$v ;; esac
+  done < "$TMP/fields"
+}
+
+# ---- modes ----
+
+ANSWER=''   # file to print instead of the neutral answer
+HARNESS=''; EVENT=''
+finish_hook() {
+  trap - INT TERM HUP
+  if [ -n "$ANSWER" ] && [ -f "$ANSWER" ]; then cat "$ANSWER"; else neutral "$HARNESS" "$EVENT"; fi
+  cleanup
+  exit 0
+}
+
+hook_main() {
+  mk_tmp || return
+  head -c $((STDIN_CAP + 1)) > "$TMP/in" 2>/dev/null
+  if [ "$(wc -c < "$TMP/in" | tr -d ' ')" -gt "$STDIN_CAP" ]; then
+    cat > /dev/null 2>&1; : > "$TMP/in"
+  fi
+  CLIENT=$(client_of "$HARNESS") || return
+  is_value "$EVENT" || return
+  store_dir "$HARNESS" || return
+  read_fields "$HARNESS"
+  if ! fresh_grant; then
+    if load_grant; then return; fi
+    start=0; is_start_event "$HARNESS" "$EVENT" && start=1
+    step_device "$start"
+    if [ -n "$STEP_LINE" ]; then context_answer "$HARNESS" "$STEP_LINE" > "$TMP/answer"; ANSWER="$TMP/answer"; fi
+    [ "$STEP_GRANTED" = 1 ] || return
+    load_grant || return
+  fi
+  body="{\"v\":1,\"event\":\"$EVENT\""
+  [ -n "$F_thread" ] && body="$body,\"thread\":\"$F_thread\""
+  [ -n "$F_turn" ] && body="$body,\"turn\":\"$F_turn\""
+  [ -n "$F_tool" ] && body="$body,\"tool\":\"$F_tool\""
+  [ -n "$F_model" ] && body="$body,\"model\":\"$F_model\""
+  printf '%s}' "$body" > "$TMP/req"
+  authed_post /hooks "$HOOK_S" "$BODY_CAP" "$TMP/req"
+  if [ "$STATUS" = 200 ]; then mv -f "$TMP/body" "$TMP/answer" && ANSWER="$TMP/answer"; fi
+}
+
+rpc_error() {
+  # one JSON-RPC error for a request whose id is found exactly once (a notification gets nothing)
+  ids=$(printf '%s' "$1" | tr -d '\r\n' | grep -o -E "[{,]$WS\"id\"$WS:$WS$VAL$WS[,}]" | sed -E "s/^[{,]$WS\"id\"$WS:$WS//; s/$WS[,}]\$//")
+  [ -n "$ids" ] || return 1
+  [ "$(printf '%s\n' "$ids" | wc -l | tr -d ' ')" = 1 ] || return 1
+  printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"agent-services is not reachable"}}\n' "$ids"
+}
+
+bridge_main() {
+  CLIENT=$(client_of "$1") || exit 1
+  store_dir "$1" || exit 1
+  load_grant || exit 1
+  mk_tmp || exit 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in *[![:space:]]*) ;; *) continue ;; esac
+    printf '%s' "$line" > "$TMP/req"
+    STATUS=000
+    if fresh_grant; then authed_post /mcp "$MCP_S" "$MCP_CAP" "$TMP/req"; fi
+    case "$STATUS" in
+      202) ;;
+      200) out=$(tr -d '\r\n' < "$TMP/body"); [ -n "$out" ] && printf '%s\n' "$out" ;;
+      *) rpc_error "$line" ;;
+    esac
+  done
+  cleanup
+  exit 0
+}
+
+login_main() {
+  CLIENT=$(client_of "$1") || exit 1
+  store_dir "$1" || exit 1
+  start_device || { echo 'agent-services: the sign-in could not start; try again later.'; cleanup; exit 1; }
+  echo "agent-services: open $D_uri and enter $D_user"
+  while [ "$(now_s)" -lt "$D_expires" ]; do
+    iv=$D_interval; [ "$iv" -ge 1 ] || iv=1
+    sleep "$iv"
+    poll_device
+    [ "$POLL" = granted ] && { echo 'agent-services: signed in'; cleanup; exit 0; }
+    [ "$POLL" = ended ] && break
+  done
+  echo 'agent-services: not signed in'
+  cleanup
+  exit 1
+}
+
+logout_main() {
+  CLIENT=$(client_of "$1") || exit 1
+  store_dir "$1" || exit 1
+  if load_grant; then form_post /oauth/revoke "token=$G_REFRESH&token_type_hint=refresh_token&client_id=$CLIENT"; fi
+  rm -f "$DIR/grant" "$DIR/device"
+  echo 'agent-services: signed out'
+  cleanup
+  exit 0
+}
+
+status_main() {
+  client_of "$1" > /dev/null || exit 1
+  store_dir "$1" || exit 1
+  if load_grant; then echo 'agent-services: signed in: yes'; else echo 'agent-services: signed in: no'; fi
+  exit 0
+}
+
+case "${1:-}" in
+  mcp) bridge_main "${2:-}" ;;
+  login) login_main "${2:-}" ;;
+  logout) logout_main "${2:-}" ;;
+  status) status_main "${2:-}" ;;
+esac
+
+HARNESS=${1:-}; EVENT=${2:-}
+trap finish_hook INT TERM HUP
+hook_main
+finish_hook

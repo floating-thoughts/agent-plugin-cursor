@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "agent-services": {
+      "type": "stdio",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${CURSOR_PLUGIN_ROOT}/hooks/as.ps1",
+        "mcp",
+        "cursor"
+      ],
+      "cwd": "${CURSOR_PLUGIN_ROOT}"
+    }
+  }
+}
